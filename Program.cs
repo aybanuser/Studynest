@@ -1,4 +1,4 @@
-using StudyNest.Views;
+using StudyNest.ModernUI;
 
 namespace StudyNest;
 
@@ -8,6 +8,6 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new StudyNestForm());
+        Application.Run(new ModernStudyNestForm());
     }
 }
