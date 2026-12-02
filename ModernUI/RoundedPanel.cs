@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.ComponentModel;
 
 namespace StudyNest.ModernUI;
@@ -30,6 +31,32 @@ internal class RoundedPanel : Panel
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int ShadowSize { get; set; }
 
+    // The shadow is expensive to draw (many stacked layers), so it is drawn once into a bitmap
+    // and reused until the panel's size changes.
+    private Bitmap? shadowCache;
+    private (int, int, int, int) shadowKey;
+
+    private void DrawCachedShadow(Graphics g, RectangleF rect)
+    {
+        var key = (Width, Height, Radius, ShadowSize);
+        if (shadowCache is null || key != shadowKey)
+        {
+            shadowCache?.Dispose();
+            shadowCache = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppPArgb);
+            using var sg = Graphics.FromImage(shadowCache);
+            sg.SmoothingMode = SmoothingMode.AntiAlias;
+            ModernTheme.DrawShadow(sg, rect, Radius, (int)(ShadowSize * 0.66), ShadowSize / 3f, 90);
+            shadowKey = key;
+        }
+        g.DrawImageUnscaled(shadowCache, 0, 0);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) shadowCache?.Dispose();
+        base.Dispose(disposing);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
@@ -39,7 +66,7 @@ internal class RoundedPanel : Panel
 
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        if (inset > 0) ModernTheme.DrawShadow(g, rect, Radius, (int)(inset * 0.66), inset / 3f, 90);
+        if (inset > 0) DrawCachedShadow(g, rect);
 
         using var path = ModernTheme.RoundedRect(rect, Radius);
         if (FillEnd is { } end)

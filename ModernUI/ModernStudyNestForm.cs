@@ -15,7 +15,7 @@ internal sealed class ModernStudyNestForm : Form
     private enum ViewKind { Notes, Study, Trash }
 
     // Change this to your own name. It shows in the profile row of the right panel.
-    private const string UserName = "User";
+    private const string UserName = "Scott";
 
     private const int SidebarWidth = 236;
     private const int SidebarAnimationDurationMs = 180;
@@ -30,11 +30,17 @@ internal sealed class ModernStudyNestForm : Form
     private Notebook selectedNotebook;
     private PageNote selectedPage;
     private ViewKind currentView = ViewKind.Notes;
-    private int sidebarWidth = SidebarWidth;
+    private int sidebarShown = SidebarWidth;   // how much of the sidebar is visible right now (0 .. SidebarWidth)
+    private bool workspaceOpen = true;          // true = the workspace is laid out to the right of the sidebar
+    private string lastSideSignature = "";      // lets RefreshSide skip rebuilding when nothing changed
     private bool sidebarOpen = true;
+    private int animFrom, animTo;      // sidebar width at the start / end of the slide
+    private long animStart;            // when the slide started (milliseconds)
+    private const int AnimMs = 380;    // the slide always takes this long, however slow a frame is
     private Action? layoutBody; // re-positions the controls inside "body" when the window is resized
 
     private RoundedPanel shell = null!;
+    private RoundedPanel sidebarHost = null!; // clips the sidebar while it slides
     private RoundedPanel sidebar = null!;
     private RoundedPanel workspace = null!;
     private RoundedPanel side = null!;
@@ -54,8 +60,6 @@ internal sealed class ModernStudyNestForm : Form
     private TextBox pageEditor = null!;
     private System.Windows.Forms.Timer sidebarTimer = null!;
     private System.Windows.Forms.Timer toastTimer = null!;
-    private readonly Stopwatch sidebarAnimationClock = new();
-    private int sidebarAnimationStartWidth;
 
     public ModernStudyNestForm()
     {
@@ -103,6 +107,7 @@ internal sealed class ModernStudyNestForm : Form
     {
         sidebarTimer.Dispose();
         toastTimer.Dispose();
+        searchTimer.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -132,10 +137,12 @@ internal sealed class ModernStudyNestForm : Form
         sidebar = new RoundedPanel { Fill = Color.Transparent };
         workspace = new RoundedPanel { Fill = Color.White, Radius = 26 };
         Controls.Add(shell);
-        shell.Controls.Add(sidebar);
+        sidebarHost = new RoundedPanel { Fill = Color.Transparent };
+        shell.Controls.Add(sidebarHost);
+        sidebarHost.Controls.Add(sidebar);
         shell.Controls.Add(workspace);
 
-        sidebarTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        sidebarTimer = new System.Windows.Forms.Timer { Interval = 12 };
         sidebarTimer.Tick += (_, _) => AnimateSidebar();
         toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visible = false; };
@@ -155,54 +162,64 @@ internal sealed class ModernStudyNestForm : Form
     private void LayoutShell()
     {
         shell.SetBounds(0, 0, ClientSize.Width, ClientSize.Height);
-        var inner = new Rectangle(ShellInset, ShellInset, Math.Max(0, shell.Width - ShellInset * 2), Math.Max(0, shell.Height - ShellInset * 2));
-        sidebar.Visible = sidebarWidth > 0;
-        sidebar.SetBounds(inner.X, inner.Y, sidebarWidth, inner.Height);
-        var left = inner.X + (sidebarWidth > 0 ? sidebarWidth : 12);
+        var inner = InnerBounds();
+        PlaceSidebar(inner);
+        var left = inner.X + (workspaceOpen ? SidebarWidth : 12);
         workspace.SetBounds(left, inner.Y + 12, Math.Max(0, inner.Right - 12 - left), Math.Max(0, inner.Height - 24));
+    }
+
+    private Rectangle InnerBounds() =>
+        new(ShellInset, ShellInset, Math.Max(0, shell.Width - ShellInset * 2), Math.Max(0, shell.Height - ShellInset * 2));
+
+    /// <summary>
+    /// Moves ONLY the sidebar (cheap). The host clips it, so it slides in and out of the left edge.
+    /// The big workspace is not touched while sliding, which is what keeps the animation smooth.
+    /// </summary>
+    private void PlaceSidebar(Rectangle inner)
+    {
+        sidebarHost.Visible = sidebarShown > 0;
+        sidebarHost.SetBounds(inner.X, inner.Y, sidebarShown, inner.Height);
+        sidebar.SetBounds(sidebarShown - SidebarWidth, 0, SidebarWidth, inner.Height);
     }
 
     private void ToggleSidebar()
     {
         sidebarOpen = !sidebarOpen;
-        sidebarAnimationStartWidth = sidebarWidth;
-        sidebarAnimationClock.Restart();
         sidebarTimer.Start();
     }
 
+    /// <summary>Time-based slide with an ease-out curve. Only the sidebar moves on each frame.</summary>
     private void AnimateSidebar()
     {
         var target = sidebarOpen ? SidebarWidth : 0;
-        var progress = Math.Min(1d, sidebarAnimationClock.Elapsed.TotalMilliseconds / SidebarAnimationDurationMs);
-        var easedProgress = progress * progress * (3 - 2 * progress);
-        sidebarWidth = (int)Math.Round(sidebarAnimationStartWidth + (target - sidebarAnimationStartWidth) * easedProgress);
-        if (progress >= 1d)
-        {
-            sidebarWidth = target;
-            sidebarTimer.Stop();
-            sidebarAnimationClock.Stop();
-        }
+        if (sidebarWidth < target) sidebarWidth = Math.Min(target, sidebarWidth + 30);
+        else if (sidebarWidth > target) sidebarWidth = Math.Max(target, sidebarWidth - 30);
         LayoutShell();
+        if (sidebarWidth == target) sidebarTimer.Stop();
     }
+
+    /// <summary>The workspace width at rest (used to decide whether the right panel fits).</summary>
+    private int FinalWorkspaceWidth() =>
+        Math.Max(0, ClientSize.Width - ShellInset * 2 - 12 - (workspaceOpen ? SidebarWidth : 12));
 
     // ---------------------------------------------------------------- sidebar
 
     private void BuildSidebar()
     {
-        sidebar.Controls.Add(new Avatar(40) { Letter = "S", Fill = Color.White, Fore = ModernTheme.Primary, Location = new Point(22, 26) });
-        sidebar.Controls.Add(new Label { Text = "StudyNest", Font = ModernTheme.Ui(17, FontStyle.Bold), ForeColor = Color.White, BackColor = Color.Transparent, AutoSize = true, Location = new Point(72, 29) });
+        sidebar.Controls.Add(new Avatar(40) { Letter = "S", Fill = Color.White, Fore = ModernTheme.Primary, BackColor = ModernTheme.ShellPurple, Location = new Point(22, 26) });
+        sidebar.Controls.Add(new Label { Text = "StudyNest", Font = ModernTheme.Ui(17, FontStyle.Bold), ForeColor = Color.White, BackColor = ModernTheme.ShellPurple, AutoSize = true, Location = new Point(72, 29) });
 
         sidebar.Controls.Add(SectionLabel("MENU", 100));
-        navNotes = NavItem("All notes", Glyph.Home, 126, ShowPage);
-        navStudy = NavItem("Study List", Glyph.Star, 174, ShowStudyList);
-        navTrash = NavItem("Trash", Glyph.Trash, 222, ShowTrash);
+        navNotes = NavItem("All notes", Glyph.Home, 126, () => { if (currentView != ViewKind.Notes) ShowPage(); });
+        navStudy = NavItem("Study List", Glyph.Star, 174, () => { if (currentView != ViewKind.Study) ShowStudyList(); });
+        navTrash = NavItem("Trash", Glyph.Trash, 222, () => { if (currentView != ViewKind.Trash) ShowTrash(); });
         sidebar.Controls.AddRange([navNotes, navStudy, navTrash]);
 
         sidebar.Controls.Add(SectionLabel("NOTEBOOKS", 292));
-        notebookList = new TransparentFlow { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
+        notebookList = new TransparentFlow { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = ModernTheme.ShellPurple };
         sidebar.Controls.Add(notebookList);
 
-        addNotebookButton = new PillButton("New notebook", Glyph.Add, PillStyle.Glass) { AutoFit = false, Size = new Size(SidebarWidth - 44, 42), AccessibleName = "Add notebook" };
+        addNotebookButton = new PillButton("New notebook", Glyph.Add, PillStyle.Glass) { AutoFit = false, Size = new Size(SidebarWidth - 44, 42), BackColor = ModernTheme.ShellPurple, AccessibleName = "Add notebook" };
         addNotebookButton.Click += (_, _) => AddNotebook();
         sidebar.Controls.Add(addNotebookButton);
     }
@@ -218,7 +235,7 @@ internal sealed class ModernStudyNestForm : Form
         Text = text,
         Font = ModernTheme.Ui(8, FontStyle.Bold),
         ForeColor = ModernTheme.SidebarText,
-        BackColor = Color.Transparent,
+        BackColor = ModernTheme.ShellPurple,
         AutoSize = true,
         Location = new Point(26, y)
     };
@@ -239,12 +256,31 @@ internal sealed class ModernStudyNestForm : Form
 
     private void RefreshNotebooks()
     {
+        var books = service.Notebooks.ToList();
+        var existing = notebookList.Controls.OfType<SidebarItem>().ToList();
+
+        // Same notebooks as before? Just update the rows that are already there (no rebuild, so no flicker).
+        if (existing.Count == books.Count && existing.Select(row => row.Tag).SequenceEqual(books.Cast<object>()))
+        {
+            for (var i = 0; i < existing.Count; i++)
+            {
+                existing[i].Text = books[i].Name;
+                existing[i].Badge = books[i].Initials;
+                existing[i].Locked = locks.HasLock(books[i]);
+                existing[i].Active = books[i] == selectedNotebook;
+                existing[i].Invalidate();
+            }
+            return;
+        }
+
+        NativeUi.Freeze(notebookList);
         notebookList.SuspendLayout();
         ClearControls(notebookList);
         foreach (var notebook in service.Notebooks)
         {
             var item = new SidebarItem(notebook.Name)
             {
+                Tag = notebook,
                 Badge = notebook.Initials,
                 Indicator = false,
                 Locked = locks.HasLock(notebook), // LOCK: shows a small lock icon for notebooks with a password
@@ -263,6 +299,7 @@ internal sealed class ModernStudyNestForm : Form
             notebookList.Controls.Add(item);
         }
         notebookList.ResumeLayout();
+        NativeUi.Thaw(notebookList);
     }
 
     // LOCK: redraw the sidebar (lock icons) AND the page. Used after any lock change or unlock.
@@ -289,7 +326,9 @@ internal sealed class ModernStudyNestForm : Form
         };
 
         search = new RoundedInput(Glyph.Search) { PlaceholderText = "Search notebooks and pages..." };
-        search.ValueChanged += (_, _) => Search(search.Value);
+        searchTimer = new System.Windows.Forms.Timer { Interval = 280 };
+        searchTimer.Tick += (_, _) => { searchTimer.Stop(); Search(search.Value); };
+        search.ValueChanged += (_, _) => { searchTimer.Stop(); searchTimer.Start(); };
 
         body = new Panel { BackColor = Color.White };
 
@@ -305,7 +344,7 @@ internal sealed class ModernStudyNestForm : Form
     {
         var w = workspace.Width;
         var h = workspace.Height;
-        var showSide = w >= 980; // on a narrow window the right panel hides itself
+        var showSide = FinalWorkspaceWidth() >= 980; // on a narrow window the right panel hides itself (decided by the END size, so it never flickers mid-slide)
         side.Visible = showSide;
         var mainWidth = showSide ? w - SidePanelWidth - 12 : w;
         if (showSide) side.SetBounds(w - SidePanelWidth - 12, 12, SidePanelWidth, Math.Max(0, h - 24));
@@ -366,22 +405,32 @@ internal sealed class ModernStudyNestForm : Form
         profile.Subtitle = $"{service.Notebooks.Count()} notebooks";
         profile.Invalidate();
 
-        ClearControls(highlightHost);
+        var locked = locks.IsLocked(selectedNotebook); // LOCK: a locked notebook must not reveal its highlights
         var pages = new List<PageNote>();
-        if (!locks.IsLocked(selectedNotebook)) // LOCK: a locked notebook must not reveal its highlights
+        if (!locked)
             pages = service.GetHighlightedPages(selectedNotebook).Where(p => !locks.IsLocked(p)).Take(4).ToList();
+
+        // Nothing changed since last time? Leave the list alone (no rebuild, so no flicker).
+        var signature = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(selectedNotebook) + "|" + locked + "|" +
+                        string.Join("|", pages.Select(p => p.Title + "\u0001" + p.StudyText));
+        if (signature == lastSideSignature) return;
+        lastSideSignature = signature;
+
+        NativeUi.Freeze(highlightHost);
+        ClearControls(highlightHost);
 
         if (pages.Count == 0)
         {
             highlightHost.Controls.Add(new Label
             {
-                Text = locks.IsLocked(selectedNotebook) ? "This notebook is locked." : "Highlight key text on a page and it will show up here.",
+                Text = locked ? "This notebook is locked." : "Highlight key text on a page and it will show up here.",
                 Font = ModernTheme.Ui(9.5f),
                 ForeColor = ModernTheme.Muted,
                 BackColor = Color.Transparent,
                 Location = new Point(8, 6),
                 Size = new Size(SidePanelWidth - 48, 44)
             });
+            NativeUi.Thaw(highlightHost);
             return;
         }
 
@@ -400,6 +449,7 @@ internal sealed class ModernStudyNestForm : Form
             row.Click += (_, _) => { selectedPage = page; ShowPage(); };
             highlightHost.Controls.Add(row);
         }
+        NativeUi.Thaw(highlightHost);
     }
 
     private static string FirstLetter(string? text) =>
@@ -413,13 +463,14 @@ internal sealed class ModernStudyNestForm : Form
 
     // ---------------------------------------------------------------- page screen
 
-    private void ShowPage()
+    private void ShowPage() => SwapBody(BuildPageScreen);
+
+    private void BuildPageScreen()
     {
         currentView = ViewKind.Notes;
         UpdateNav();
         SetTitle(selectedNotebook.Name);
         RefreshSide();
-        ClearBody();
         body.AutoScroll = false;
         layoutBody = null;
 
@@ -459,7 +510,7 @@ internal sealed class ModernStudyNestForm : Form
                 Margin = new Padding(0, 0, 8, 0)
             };
             if (card.Selected) selectedCard = card;
-            card.Click += (_, _) => { selectedPage = captured; ShowPage(); };
+            card.Click += (_, _) => { if (captured == selectedPage) return; selectedPage = captured; ShowPage(); };
             tabs.Controls.Add(card);
         }
         var addTab = new PageCard { AddMode = true, Size = new Size(96, 118), Margin = new Padding(0) };
@@ -592,13 +643,14 @@ internal sealed class ModernStudyNestForm : Form
 
     // ---------------------------------------------------------------- study list and trash
 
-    private void ShowStudyList()
+    private void ShowStudyList() => SwapBody(BuildStudyScreen);
+
+    private void BuildStudyScreen()
     {
         currentView = ViewKind.Study;
         UpdateNav();
         SetTitle("Study List");
         RefreshSide();
-        ClearBody();
         layoutBody = null;
         body.AutoScroll = true;
 
@@ -639,13 +691,14 @@ internal sealed class ModernStudyNestForm : Form
         if (count == 0) AddEmptyState("No highlighted passages yet. Open a page and highlight key text.", 48);
     }
 
-    private void ShowTrash()
+    private void ShowTrash() => SwapBody(BuildTrashScreen);
+
+    private void BuildTrashScreen()
     {
         currentView = ViewKind.Trash;
         UpdateNav();
         SetTitle("Trash");
         RefreshSide();
-        ClearBody();
         layoutBody = null;
         body.AutoScroll = true;
 
@@ -685,6 +738,7 @@ internal sealed class ModernStudyNestForm : Form
         // LOCK: locks.IsHidden makes search skip locked pages, so their text can't be found.
         var result = service.FindFirstMatch(query, locks.IsHidden);
         if (result is null) return;
+        if (result.Notebook == selectedNotebook && result.Page == selectedPage && currentView == ViewKind.Notes) return;
         selectedNotebook = result.Notebook;
         selectedPage = result.Page;
         RefreshNotebooks(); // keeps the sidebar highlight in sync with the match
@@ -703,7 +757,28 @@ internal sealed class ModernStudyNestForm : Form
 
     // ---------------------------------------------------------------- helpers
 
-    private void ClearBody() => ClearControls(body);
+    /// <summary>
+    /// Builds a screen inside a NEW, hidden panel, then shows it in one go and throws the old one away.
+    /// The user never sees a half-built screen, so there is nothing to flash or jump.
+    /// </summary>
+    private void SwapBody(Action build)
+    {
+        var old = body;
+        var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
+        fresh.Resize += (_, _) => layoutBody?.Invoke();
+        body = fresh;
+        layoutBody = null;
+        workspace.Controls.Add(fresh);
+
+        build(); // fills "fresh" while it is still invisible
+
+        fresh.BringToFront();
+        fresh.Visible = true;
+        if (toast.Visible) toast.BringToFront();
+        workspace.Controls.Remove(old);
+        if (IsHandleCreated) BeginInvoke(new Action(old.Dispose));
+        else old.Dispose();
+    }
 
     /// <summary>
     /// Removes every child control, then disposes them AFTER the current event finishes.
