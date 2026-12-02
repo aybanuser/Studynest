@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using StudyNest.Models;
 using StudyNest.Services;
@@ -14,9 +15,10 @@ internal sealed class ModernStudyNestForm : Form
     private enum ViewKind { Notes, Study, Trash }
 
     // Change this to your own name. It shows in the profile row of the right panel.
-    private const string UserName = "Scott";
+    private const string UserName = "User";
 
     private const int SidebarWidth = 236;
+    private const int SidebarAnimationDurationMs = 180;
     private const int SidePanelWidth = 304;
     private const int ShellInset = 24;
     private const int HighlightTop = 398;
@@ -52,6 +54,8 @@ internal sealed class ModernStudyNestForm : Form
     private TextBox pageEditor = null!;
     private System.Windows.Forms.Timer sidebarTimer = null!;
     private System.Windows.Forms.Timer toastTimer = null!;
+    private readonly Stopwatch sidebarAnimationClock = new();
+    private int sidebarAnimationStartWidth;
 
     public ModernStudyNestForm()
     {
@@ -131,7 +135,7 @@ internal sealed class ModernStudyNestForm : Form
         shell.Controls.Add(sidebar);
         shell.Controls.Add(workspace);
 
-        sidebarTimer = new System.Windows.Forms.Timer { Interval = 12 };
+        sidebarTimer = new System.Windows.Forms.Timer { Interval = 16 };
         sidebarTimer.Tick += (_, _) => AnimateSidebar();
         toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visible = false; };
@@ -161,16 +165,24 @@ internal sealed class ModernStudyNestForm : Form
     private void ToggleSidebar()
     {
         sidebarOpen = !sidebarOpen;
+        sidebarAnimationStartWidth = sidebarWidth;
+        sidebarAnimationClock.Restart();
         sidebarTimer.Start();
     }
 
     private void AnimateSidebar()
     {
         var target = sidebarOpen ? SidebarWidth : 0;
-        if (sidebarWidth < target) sidebarWidth = Math.Min(target, sidebarWidth + 30);
-        else if (sidebarWidth > target) sidebarWidth = Math.Max(target, sidebarWidth - 30);
+        var progress = Math.Min(1d, sidebarAnimationClock.Elapsed.TotalMilliseconds / SidebarAnimationDurationMs);
+        var easedProgress = progress * progress * (3 - 2 * progress);
+        sidebarWidth = (int)Math.Round(sidebarAnimationStartWidth + (target - sidebarAnimationStartWidth) * easedProgress);
+        if (progress >= 1d)
+        {
+            sidebarWidth = target;
+            sidebarTimer.Stop();
+            sidebarAnimationClock.Stop();
+        }
         LayoutShell();
-        if (sidebarWidth == target) sidebarTimer.Stop();
     }
 
     // ---------------------------------------------------------------- sidebar
