@@ -18,7 +18,8 @@ internal sealed class SidebarItem : Control
         SetStyle(ControlStyles.SupportsTransparentBackColor | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         SetStyle(ControlStyles.Selectable, false);
-        BackColor = Color.Transparent;
+        // Solid (not transparent) so it can move with the sidebar without asking its parents to repaint behind it.
+        BackColor = ModernTheme.ShellPurple;
         Cursor = Cursors.Hand;
         Size = new Size(220, 44);
         Text = text;
