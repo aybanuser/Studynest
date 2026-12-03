@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using StudyNest.Models;
 using StudyNest.Services;
 using StudyNest.Views; // DrawingDialog, DrawingRenderer, CanvasPanel (reused as they are)
@@ -14,14 +14,10 @@ internal sealed class ModernStudyNestForm : Form
 {
     private enum ViewKind { Notes, Study, Trash }
 
-    // Change this to your own name. It shows in the profile row of the right panel.
-    private const string UserName = "Scott";
-
     private const int SidebarWidth = 236;
-    private const int SidebarAnimationDurationMs = 180;
     private const int SidePanelWidth = 304;
     private const int ShellInset = 24;
-    private const int HighlightTop = 398;
+    private const int HighlightTop = 506;
 
     private readonly NotebookService service = new();
     private readonly LockService locks = new();
@@ -31,7 +27,8 @@ internal sealed class ModernStudyNestForm : Form
     private PageNote selectedPage;
     private ViewKind currentView = ViewKind.Notes;
     private int sidebarShown = SidebarWidth;   // how much of the sidebar is visible right now (0 .. SidebarWidth)
-    private bool workspaceOpen = true;          // true = the workspace is laid out to the right of the sidebar
+    private bool sideShown = true;              // is the right panel visible (it hides itself on narrow windows)?
+    private bool lightFrames;                   // true = a slide frame was slow, so the page contents wait until the slide ends
     private string lastSideSignature = "";      // lets RefreshSide skip rebuilding when nothing changed
     private bool sidebarOpen = true;
     private int animFrom, animTo;      // sidebar width at the start / end of the slide
@@ -56,10 +53,14 @@ internal sealed class ModernStudyNestForm : Form
     private Label titleLabel = null!;
     private Label toastLabel = null!;
     private RoundedInput search = null!;
-    private ListRow profile = null!;
+    private MiniCalendar calendar = null!;
+    private RoundedPanel reminderHost = null!;
+    private Label reminderDateLabel = null!;
+    private PillButton addReminderButton = null!;
     private TextBox pageEditor = null!;
     private System.Windows.Forms.Timer sidebarTimer = null!;
     private System.Windows.Forms.Timer toastTimer = null!;
+    private System.Windows.Forms.Timer searchTimer = null!;
 
     public ModernStudyNestForm()
     {
@@ -142,20 +143,22 @@ internal sealed class ModernStudyNestForm : Form
         sidebarHost.Controls.Add(sidebar);
         shell.Controls.Add(workspace);
 
-        sidebarTimer = new System.Windows.Forms.Timer { Interval = 12 };
+        sidebarTimer = new System.Windows.Forms.Timer { Interval = 8 };
         sidebarTimer.Tick += (_, _) => AnimateSidebar();
         toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visible = false; };
 
         BuildSidebar();
         BuildWorkspace();
+        shell.Controls.Add(side); // the right panel lives on the shell, NOT inside the workspace, so it never moves or reflows when the sidebar slides
+        side.BringToFront();
 
         // Every region is positioned by hand, so the order controls are added in never matters.
         Resize += (_, _) => LayoutShell();
         sidebar.Resize += (_, _) => LayoutSidebar();
         workspace.Resize += (_, _) => LayoutWorkspace();
         side.Resize += (_, _) => LayoutSide();
-        body.Resize += (_, _) => layoutBody?.Invoke();
+        body.Resize += (_, _) => { if (!lightFrames) layoutBody?.Invoke(); };
         LayoutShell();
     }
 
@@ -164,8 +167,24 @@ internal sealed class ModernStudyNestForm : Form
         shell.SetBounds(0, 0, ClientSize.Width, ClientSize.Height);
         var inner = InnerBounds();
         PlaceSidebar(inner);
-        var left = inner.X + (workspaceOpen ? SidebarWidth : 12);
+        PlaceSide(inner);      // before the workspace: the workspace needs to know whether the right panel is shown
+        PlaceWorkspace(inner);
+    }
+
+    /// <summary>The workspace's left edge follows the sidebar's right edge, so it is pushed along while the sidebar slides.</summary>
+    private void PlaceWorkspace(Rectangle inner)
+    {
+        var left = inner.X + Math.Max(12, sidebarShown);
         workspace.SetBounds(left, inner.Y + 12, Math.Max(0, inner.Right - 12 - left), Math.Max(0, inner.Height - 24));
+    }
+
+    /// <summary>The right panel always sits against the right edge, whatever the sidebar is doing.</summary>
+    private void PlaceSide(Rectangle inner)
+    {
+        sideShown = FinalWorkspaceWidth() >= 980; // on a narrow window the right panel hides itself
+        side.Visible = sideShown;
+        if (sideShown)
+            side.SetBounds(inner.Right - 24 - SidePanelWidth, inner.Y + 24, SidePanelWidth, Math.Max(0, inner.Height - 48));
     }
 
     private Rectangle InnerBounds() =>
@@ -185,22 +204,44 @@ internal sealed class ModernStudyNestForm : Form
     private void ToggleSidebar()
     {
         sidebarOpen = !sidebarOpen;
+        animFrom = sidebarShown;
+        animTo = sidebarOpen ? SidebarWidth : 0;
+        animStart = Environment.TickCount64;
+        lightFrames = false;
+        PlaceSide(InnerBounds()); // decide now whether the right panel fits at the final size
         sidebarTimer.Start();
+        AnimateSidebar();         // draw the first frame right away, so pressing the button reacts instantly
     }
 
-    /// <summary>Time-based slide with an ease-out curve. Only the sidebar moves on each frame.</summary>
+    /// <summary>
+    /// Time-based slide with an ease-out curve. The sidebar and the workspace's left edge move together (a smooth "push").
+    /// If a frame turns out slow, the page contents stop re-laying out until the slide ends, so the motion stays smooth.
+    /// </summary>
     private void AnimateSidebar()
     {
-        var target = sidebarOpen ? SidebarWidth : 0;
-        if (sidebarWidth < target) sidebarWidth = Math.Min(target, sidebarWidth + 30);
-        else if (sidebarWidth > target) sidebarWidth = Math.Max(target, sidebarWidth - 30);
-        LayoutShell();
-        if (sidebarWidth == target) sidebarTimer.Stop();
+        var frame = System.Diagnostics.Stopwatch.StartNew();
+        var t = Math.Min(1.0, (Environment.TickCount64 - animStart) / (double)AnimMs);
+        var eased = 1 - Math.Pow(1 - t, 3);
+        var last = t >= 1;
+        if (last) lightFrames = false;
+
+        sidebarShown = (int)Math.Round(animFrom + (animTo - animFrom) * eased);
+        var inner = InnerBounds();
+        PlaceSidebar(inner);
+        PlaceWorkspace(inner);
+
+        if (last)
+        {
+            sidebarTimer.Stop();
+            layoutBody?.Invoke(); // final, full layout of the page
+            return;
+        }
+        if (frame.ElapsedMilliseconds > 35) lightFrames = true;
     }
 
     /// <summary>The workspace width at rest (used to decide whether the right panel fits).</summary>
     private int FinalWorkspaceWidth() =>
-        Math.Max(0, ClientSize.Width - ShellInset * 2 - 12 - (workspaceOpen ? SidebarWidth : 12));
+        Math.Max(0, ClientSize.Width - ShellInset * 2 - 12 - (sidebarOpen ? SidebarWidth : 12));
 
     // ---------------------------------------------------------------- sidebar
 
@@ -337,17 +378,14 @@ internal sealed class ModernStudyNestForm : Form
         toast.Controls.Add(toastLabel);
 
         BuildSide();
-        workspace.Controls.AddRange([toggle, titleLabel, search, body, side, toast]);
+        workspace.Controls.AddRange([toggle, titleLabel, search, body, toast]);
     }
 
     private void LayoutWorkspace()
     {
         var w = workspace.Width;
         var h = workspace.Height;
-        var showSide = FinalWorkspaceWidth() >= 980; // on a narrow window the right panel hides itself (decided by the END size, so it never flickers mid-slide)
-        side.Visible = showSide;
-        var mainWidth = showSide ? w - SidePanelWidth - 12 : w;
-        if (showSide) side.SetBounds(w - SidePanelWidth - 12, 12, SidePanelWidth, Math.Max(0, h - 24));
+        var mainWidth = sideShown ? w - SidePanelWidth - 12 : w;
 
         const int pad = 32;
         toggle.Location = new Point(pad - 8, 22);
@@ -372,46 +410,106 @@ internal sealed class ModernStudyNestForm : Form
         toastTimer.Start();
     }
 
-    // ---------------------------------------------------------------- right panel (profile, calendar, highlights)
+    // ---------------------------------------------------------------- right panel (calendar, reminders, highlights)
 
     private void BuildSide()
     {
-        side = new RoundedPanel { Fill = ModernTheme.Lavender, Radius = 24 };
-        profile = new ListRow
-        {
-            Hoverable = false,
-            Letter = char.ToUpperInvariant(UserName[0]).ToString(),
-            Title = UserName,
-            Location = new Point(18, 20),
-            Size = new Size(SidePanelWidth - 36, 52)
-        };
-        var calendar = new MiniCalendar { Location = new Point(18, 90) };
-        var heading = new Label { Text = "Study highlights", Font = ModernTheme.Ui(12, FontStyle.Bold), ForeColor = ModernTheme.Primary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 366) };
+        // BackColor White: the corners behind the rounded lavender card must show the white workspace, not the purple shell.
+        side = new RoundedPanel { Fill = ModernTheme.Lavender, Radius = 24, BackColor = Color.White };
+
+        calendar = new MiniCalendar { Location = new Point(18, 16), HasReminder = ReminderStore.Has };
+        calendar.SelectedDateChanged += (_, _) => RefreshReminders();
+
+        var remindersHeading = new Label { Text = "Reminders", Font = ModernTheme.Ui(12, FontStyle.Bold), ForeColor = ModernTheme.Primary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 294) };
+        addReminderButton = new PillButton("Add", Glyph.Add, PillStyle.Filled) { Height = 32, AccessibleName = "Add reminder" };
+        addReminderButton.Location = new Point(SidePanelWidth - 24 - addReminderButton.Width, 288);
+        addReminderButton.Click += (_, _) => AddReminder();
+        reminderDateLabel = new Label { Font = ModernTheme.Ui(9), ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 322) };
+        reminderHost = new RoundedPanel { Fill = Color.Transparent, Location = new Point(12, 344), Size = new Size(SidePanelWidth - 24, 124) };
+
+        var heading = new Label { Text = "Study highlights", Font = ModernTheme.Ui(12, FontStyle.Bold), ForeColor = ModernTheme.Primary, BackColor = Color.Transparent, AutoSize = true, Location = new Point(24, 478) };
         var seeAll = new Label { Text = "See all", Font = ModernTheme.Ui(9.5f, FontStyle.Bold), ForeColor = ModernTheme.Primary, BackColor = Color.Transparent, AutoSize = true, Cursor = Cursors.Hand };
-        seeAll.Location = new Point(SidePanelWidth - 24 - seeAll.PreferredWidth, 370);
+        seeAll.Location = new Point(SidePanelWidth - 24 - seeAll.PreferredWidth, 482);
         seeAll.Click += (_, _) => ShowStudyList();
-        highlightHost = new RoundedPanel { Fill = Color.Transparent, Location = new Point(12, HighlightTop), Size = new Size(SidePanelWidth - 24, 200) };
-        side.Controls.AddRange([profile, calendar, heading, seeAll, highlightHost]);
+        highlightHost = new RoundedPanel { Fill = Color.Transparent, Location = new Point(12, HighlightTop), Size = new Size(SidePanelWidth - 24, 140) };
+
+        side.Controls.AddRange([calendar, remindersHeading, addReminderButton, reminderDateLabel, reminderHost, heading, seeAll, highlightHost]);
+        RefreshReminders();
     }
 
     private void LayoutSide()
     {
         highlightHost.SetBounds(12, HighlightTop, SidePanelWidth - 24, Math.Max(0, side.Height - HighlightTop - 14));
+        RefreshSide(); // how many highlight rows fit may have changed (it skips the rebuild if not)
     }
 
-    /// <summary>Refreshes the notebook count and the highlight list in the right panel.</summary>
+    /// <summary>Asks for the text and saves a reminder on the date picked in the calendar.</summary>
+    private void AddReminder()
+    {
+        var date = calendar.SelectedDate;
+        var text = ModernDialogs.Prompt(this, "New reminder", $"Reminder for {date.ToString("dddd, MMM d", CultureInfo.CurrentCulture)}:", "", "Add");
+        if (string.IsNullOrWhiteSpace(text)) return;
+        ReminderStore.Add(date, text.Trim());
+        RefreshReminders();
+    }
+
+    /// <summary>Shows the reminders of the picked date under the calendar (and refreshes the dots on the calendar).</summary>
+    private void RefreshReminders()
+    {
+        var date = calendar.SelectedDate;
+        var items = ReminderStore.Get(date);
+        reminderDateLabel.Text = date == DateTime.Today ? "Today" : date.ToString("dddd, MMM d", CultureInfo.CurrentCulture);
+
+        NativeUi.Freeze(reminderHost);
+        ClearControls(reminderHost);
+        if (items.Count == 0)
+        {
+            reminderHost.Controls.Add(new Label
+            {
+                Text = "Nothing planned. Pick a date, then press Add.",
+                Font = ModernTheme.Ui(9.5f),
+                ForeColor = ModernTheme.Muted,
+                BackColor = Color.Transparent,
+                Location = new Point(12, 4),
+                Size = new Size(SidePanelWidth - 48, 40)
+            });
+        }
+        else
+        {
+            var rows = items.Count > 3 ? 2 : items.Count; // with more than 3, show 2 and a "+N more" line
+            for (var i = 0; i < rows; i++)
+            {
+                var index = i;
+                var row = new ReminderRow(items[i]) { Location = new Point(4, i * 40), Size = new Size(SidePanelWidth - 32, 36) };
+                row.DeleteClicked += (_, _) => { ReminderStore.Remove(date, index); RefreshReminders(); };
+                reminderHost.Controls.Add(row);
+            }
+            if (items.Count > rows)
+                reminderHost.Controls.Add(new Label
+                {
+                    Text = $"+{items.Count - rows} more on this day",
+                    Font = ModernTheme.Ui(9, FontStyle.Bold),
+                    ForeColor = ModernTheme.Muted,
+                    BackColor = Color.Transparent,
+                    AutoSize = true,
+                    Location = new Point(14, rows * 40 + 6)
+                });
+        }
+        NativeUi.Thaw(reminderHost);
+        calendar.Invalidate(); // refresh the reminder dots
+    }
+
+    /// <summary>Refreshes the highlight list in the right panel.</summary>
     private void RefreshSide()
     {
-        profile.Subtitle = $"{service.Notebooks.Count()} notebooks";
-        profile.Invalidate();
-
         var locked = locks.IsLocked(selectedNotebook); // LOCK: a locked notebook must not reveal its highlights
+        var capacity = Math.Max(1, highlightHost.Height / 56); // how many 56px rows fit
         var pages = new List<PageNote>();
         if (!locked)
-            pages = service.GetHighlightedPages(selectedNotebook).Where(p => !locks.IsLocked(p)).Take(4).ToList();
+            pages = service.GetHighlightedPages(selectedNotebook).Where(p => !locks.IsLocked(p)).Take(capacity).ToList();
 
         // Nothing changed since last time? Leave the list alone (no rebuild, so no flicker).
-        var signature = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(selectedNotebook) + "|" + locked + "|" +
+        var signature = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(selectedNotebook) + "|" + locked + "|" + capacity + "|" +
                         string.Join("|", pages.Select(p => p.Title + "\u0001" + p.StudyText));
         if (signature == lastSideSignature) return;
         lastSideSignature = signature;
@@ -546,7 +644,7 @@ internal sealed class ModernStudyNestForm : Form
         AddTool(tools, "I", FontStyle.Italic, () => pageEditor.SelectedText = $"_{pageEditor.SelectedText}_");
         AddTool(tools, "Highlight", FontStyle.Regular, () => pageEditor.SelectedText = $"=={pageEditor.SelectedText}==");
         AddTool(tools, "U", FontStyle.Underline, () => pageEditor.SelectedText = $"__{pageEditor.SelectedText}__");
-        AddTool(tools, "Draw", FontStyle.Regular, ShowDrawing, Glyph.Edit);
+        AddTool(tools, "Draw", FontStyle.Regular, AddDrawing, Glyph.Edit);
         AddTool(tools, "Move to trash", FontStyle.Regular, () => { service.MoveToTrash(selectedPage); ShowPage(); }, Glyph.Trash);
         // LOCK: menu button (Set password / Lock now / Remove lock) for this page, at the end of the toolbar.
         tools.Controls.Add(lockUi.CreateMenuButton("Page lock", "this page", selectedPage, RefreshAll));
@@ -569,21 +667,28 @@ internal sealed class ModernStudyNestForm : Form
         var editorCard = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 22, Padding = new Padding(24, 20, 20, 16) };
         editorCard.Controls.Add(editor);
 
-        var tip = new Label { Text = "Tip: select text, then use Highlight or U. Highlighted passages appear in Study List.", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9), AutoSize = true };
+        var tip = new Label { Text = "Tip: select text, then use Highlight or U. Press Draw to sketch (up to 3 saved drawings per page).", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9), AutoSize = true };
         body.Controls.AddRange([title, tools, editorCard, tip]);
 
-        // ---- saved drawing preview (only when the page has one)
+        // ---- saved drawings: small previews below the notepad. Click one to edit it.
+        var blocks = DrawingStore.Get(selectedPage);
         Label? drawLabel = null;
-        RoundedPanel? drawCard = null;
-        if (selectedPage.Strokes.Count > 0)
+        var previews = new List<RoundedPanel>();
+        if (blocks.Count > 0)
         {
-            drawLabel = new Label { Text = "Saved drawing (click to edit)", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9, FontStyle.Bold), AutoSize = true };
-            var preview = new CanvasPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(252, 253, 255), Cursor = Cursors.Hand };
-            preview.Paint += (_, e) => DrawingRenderer.DrawStrokesFit(e.Graphics, selectedPage.Strokes, preview.ClientSize);
-            preview.Click += (_, _) => ShowDrawing();
-            drawCard = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 20, Padding = new Padding(10) };
-            drawCard.Controls.Add(preview);
-            body.Controls.AddRange([drawLabel, drawCard]);
+            drawLabel = new Label { Text = $"Saved drawings ({blocks.Count}/{DrawingStore.MaxPerPage})  \u00B7  click one to edit", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9, FontStyle.Bold), AutoSize = true };
+            body.Controls.Add(drawLabel);
+            foreach (var block in blocks)
+            {
+                var captured = block;
+                var surface = new CanvasPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(252, 253, 255), Cursor = Cursors.Hand };
+                surface.Paint += (_, e) => DrawingRenderer.DrawStrokesFit(e.Graphics, captured.Strokes, surface.ClientSize);
+                surface.Click += (_, _) => EditDrawing(captured);
+                var card = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 20, Padding = new Padding(10) };
+                card.Controls.Add(surface);
+                previews.Add(card);
+                body.Controls.Add(card);
+            }
         }
 
         layoutBody = () =>
@@ -597,13 +702,17 @@ internal sealed class ModernStudyNestForm : Form
             var tipTop = h - 22;
             tip.Location = new Point(2, tipTop);
             var editorBottom = tipTop - 8;
-            if (drawCard is not null && drawLabel is not null)
+            if (drawLabel is not null)
             {
-                var drawBottom = tipTop - 8;
-                var drawTop = drawBottom - 120;
-                drawCard.SetBounds(0, drawTop, w, 120);
-                drawLabel.Location = new Point(2, drawTop - 24);
-                editorBottom = drawTop - 30;
+                // Always 3 equal slots, filled from the left, so the previews keep the same size as you add more.
+                const int previewHeight = 120;
+                const int gap = 12;
+                var previewWidth = (w - gap * (DrawingStore.MaxPerPage - 1)) / DrawingStore.MaxPerPage;
+                var previewTop = tipTop - 8 - previewHeight;
+                for (var i = 0; i < previews.Count; i++)
+                    previews[i].SetBounds(i * (previewWidth + gap), previewTop, previewWidth, previewHeight);
+                drawLabel.Location = new Point(2, previewTop - 24);
+                editorBottom = previewTop - 30;
             }
             editorCard.SetBounds(0, editorTop, w, Math.Max(120, editorBottom - editorTop));
         };
@@ -621,12 +730,42 @@ internal sealed class ModernStudyNestForm : Form
         }));
     }
 
-    private void ShowDrawing()
+    /// <summary>"Draw" button: opens the drawing window for a NEW drawing (at most DrawingStore.MaxPerPage per page).</summary>
+    private void AddDrawing()
     {
-        using var dialog = new DrawingDialog(selectedPage.Strokes);
+        if (DrawingStore.Get(selectedPage).Count >= DrawingStore.MaxPerPage)
+        {
+            ShowToast($"Maximum of {DrawingStore.MaxPerPage} drawings per page");
+            return;
+        }
+        EditDrawing(null);
+    }
+
+    /// <summary>
+    /// Opens the drawing window. block = null makes a new drawing; otherwise that drawing is edited.
+    /// Save puts it below the notepad. Saving an empty drawing removes it.
+    /// </summary>
+    private void EditDrawing(DrawingBlock? block)
+    {
+        var blocks = DrawingStore.Get(selectedPage);
+        using var dialog = new DrawingDialog(block?.Strokes ?? new List<List<Point>>());
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        selectedPage.Strokes = dialog.Strokes;
-        ShowPage(); // refresh so the saved drawing shows on the page
+
+        if (block is null)
+        {
+            if (dialog.Strokes.Count == 0) return; // nothing drawn, nothing to add
+            blocks.Add(new DrawingBlock { Strokes = dialog.Strokes });
+        }
+        else if (dialog.Strokes.Count == 0)
+        {
+            blocks.Remove(block); // the user cleared it and saved
+        }
+        else
+        {
+            block.Strokes = dialog.Strokes;
+        }
+        DrawingStore.Sync(selectedPage, blocks);
+        ShowPage(); // rebuild so the previews below the notepad are up to date
     }
 
     private static void AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
@@ -765,7 +904,7 @@ internal sealed class ModernStudyNestForm : Form
     {
         var old = body;
         var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
-        fresh.Resize += (_, _) => layoutBody?.Invoke();
+        fresh.Resize += (_, _) => { if (!lightFrames) layoutBody?.Invoke(); };
         body = fresh;
         layoutBody = null;
         workspace.Controls.Add(fresh);
