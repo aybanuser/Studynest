@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using StudyNest.Models; // DrawingBlock
 using StudyNest.Views; // DrawingRenderer (reused as it is)
 
 namespace StudyNest.ModernUI;

@@ -5,22 +5,45 @@ namespace StudyNest.Services;
 /// <summary>
 /// All the app's rules and data in one place. It never touches a window or a control,
 /// so it can be tested from a plain console project.
+/// It loads the notebooks from the database when it is created, and saves them when Save() is called.
 /// </summary>
 public sealed class NotebookService
 {
-    // Sample data (will be replaced by the database later).
-    public List<Notebook> Notebooks { get; } =
-    [
-        new("Computer Science", "CS", new("Binary Search Trees", "Review traversal, balancing, and common operations.")),
-        new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
-        new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
-    ];
+    private readonly NotebookRepository repository = new();
+
+    /// <summary>All notebooks, loaded from the database.</summary>
+    public List<Notebook> Notebooks { get; }
+
+    /// <summary>
+    /// Raised whenever this service changes the notes (new notebook, new page, trash, restore).
+    /// The window listens to it and schedules a save. This way the service doesn't need to know about the window.
+    /// </summary>
+    public event Action? Changed;
+
+    public NotebookService()
+    {
+        Database.CreateTables(); // safe to call every time: it only creates tables that are missing
+        Notebooks = repository.LoadAll();
+
+        // Very first start: the database is empty, so add the sample notebooks and save them.
+        if (Notebooks.Count == 0)
+        {
+            Notebooks.AddRange(CreateSampleNotebooks());
+            Save();
+        }
+    }
+
+    /// <summary>Writes all notebooks to the database.</summary>
+    public void Save() => repository.SaveAll(Notebooks);
+
+    /// <summary>The first two letters of a name, in capitals ("Physics" becomes "PH").</summary>
+    public static string MakeInitials(string name) => name[..Math.Min(2, name.Length)].ToUpperInvariant();
 
     public Notebook AddNotebook(string name)
     {
-        var initials = name[..Math.Min(2, name.Length)].ToUpperInvariant();
-        var notebook = new Notebook(name, initials, new PageNote("First page", "Start writing your notes here."));
+        var notebook = new Notebook(name, MakeInitials(name), new PageNote("First page", "Start writing your notes here."));
         Notebooks.Add(notebook);
+        Changed?.Invoke(); // "?." means: only call it if someone is listening
         return notebook;
     }
 
@@ -28,6 +51,7 @@ public sealed class NotebookService
     {
         var page = new PageNote("Untitled page", "Start writing your notes here.");
         notebook.Pages.Add(page);
+        Changed?.Invoke();
         return page;
     }
 
@@ -37,9 +61,17 @@ public sealed class NotebookService
         return notebook.Pages.FirstOrDefault(p => !p.Deleted) ?? AddPage(notebook);
     }
 
-    public void MoveToTrash(PageNote page) => page.Deleted = true;
+    public void MoveToTrash(PageNote page)
+    {
+        page.Deleted = true;
+        Changed?.Invoke();
+    }
 
-    public void Restore(PageNote page) => page.Deleted = false;
+    public void Restore(PageNote page)
+    {
+        page.Deleted = false;
+        Changed?.Invoke();
+    }
 
     public IEnumerable<PageNote> GetTrash()
     {
@@ -68,4 +100,12 @@ public sealed class NotebookService
         }
         return null;
     }
+
+    /// <summary>The notebooks a brand-new user starts with.</summary>
+    private static List<Notebook> CreateSampleNotebooks() =>
+    [
+        new("Computer Science", "CS", new("Binary Search Trees", "Review traversal, balancing, and common operations.")),
+        new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
+        new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
+    ];
 }
