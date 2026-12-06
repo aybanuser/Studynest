@@ -16,6 +16,8 @@ public sealed class NotebookService
         new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
     ];
 
+    public IEnumerable<Notebook> GetActiveNotebooks() => Notebooks.Where(n => !n.Deleted);
+
     public Notebook AddNotebook(string name)
     {
         var initials = name[..Math.Min(2, name.Length)].ToUpperInvariant();
@@ -39,11 +41,25 @@ public sealed class NotebookService
 
     public void MoveToTrash(PageNote page) => page.Deleted = true;
 
+    public void MoveToTrash(Notebook notebook) => notebook.Deleted = true;
+
     public void Restore(PageNote page) => page.Deleted = false;
+
+    public void Restore(Notebook notebook) => notebook.Deleted = false;
+
+    public void PermanentlyDelete(PageNote page)
+    {
+        var notebook = Notebooks.First(n => n.Pages.Contains(page));
+        notebook.Pages.Remove(page);
+    }
+
+    public void PermanentlyDelete(Notebook notebook) => Notebooks.Remove(notebook);
+
+    public IEnumerable<Notebook> GetTrashNotebooks() => Notebooks.Where(n => n.Deleted);
 
     public IEnumerable<PageNote> GetTrash()
     {
-        return Notebooks.SelectMany(n => n.Pages).Where(p => p.Deleted);
+        return Notebooks.Where(n => !n.Deleted).SelectMany(n => n.Pages).Where(p => p.Deleted);
     }
 
     public IEnumerable<PageNote> GetHighlightedPages(Notebook notebook)
@@ -57,7 +73,7 @@ public sealed class NotebookService
     /// </summary>
     public SearchResult? FindFirstMatch(string query, Func<Notebook, PageNote, bool>? isHidden = null)
     {
-        foreach (var notebook in Notebooks)
+        foreach (var notebook in GetActiveNotebooks())
         {
             var page = notebook.Pages.FirstOrDefault(p => !p.Deleted &&
                 // Skip locked pages (isHidden is null when no lock check is given, so nothing is skipped).

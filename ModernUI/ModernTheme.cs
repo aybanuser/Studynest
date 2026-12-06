@@ -7,7 +7,7 @@ namespace StudyNest.ModernUI;
 internal static class Glyph
 {
     public const string Home = "\uE80F", Search = "\uE721", Add = "\uE710", Lock = "\uE72E", Unlock = "\uE785";
-    public const string Trash = "\uE74D", Edit = "\uE70F", Star = "\uE734", Menu = "\uE700";
+    public const string Trash = "\uE74D", Edit = "\uE70F", View = "\uE890", Star = "\uE734", Menu = "\uE700";
     public const string Left = "\uE76B", Right = "\uE76C", Undo = "\uE7A7";
 }
 

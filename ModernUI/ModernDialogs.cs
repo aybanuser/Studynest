@@ -1,4 +1,5 @@
 using StudyNest.Services;
+using StudyNest.Models;
 
 namespace StudyNest.ModernUI;
 
@@ -18,6 +19,96 @@ internal static class ModernDialogs
     /// <summary>Asks for an existing password (one masked box). Used by "Remove lock".</summary>
     public static string? AskPassword(IWin32Window owner, string title, string message) =>
         AskText(owner, title, message, "", "OK", password: true);
+
+    public static void ViewContent(IWin32Window owner, string title, string content)
+    {
+        using var dialog = Create(title, 460);
+        AddHeader(dialog, title, "This is a read-only preview.");
+
+        var preview = new TextBox
+        {
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            BorderStyle = BorderStyle.FixedSingle,
+            Font = ModernTheme.Ui(10),
+            ForeColor = ModernTheme.Ink,
+            BackColor = Color.White,
+            Location = new Point(Pad, 98),
+            Size = new Size(ContentWidth, 288),
+            Text = content
+        };
+        var close = new PillButton("Close", "", PillStyle.Filled)
+        {
+            AutoFit = false,
+            Size = new Size(104, 38),
+            Location = new Point(dialog.ClientSize.Width - Pad - 104, dialog.ClientSize.Height - 58)
+        };
+        dialog.Controls.Add(preview);
+        close.Click += (_, _) => dialog.DialogResult = DialogResult.OK;
+        WireKeys(dialog, close);
+        dialog.Shown += (_, _) => preview.Focus();
+        dialog.ShowDialog(owner);
+    }
+
+    public static void ViewNotebookPages(IWin32Window owner, Notebook notebook, string title, Func<PageNote, bool> isHidden)
+    {
+        using var dialog = Create(title, 460);
+        AddHeader(dialog, title, "Select a page to view it in a separate window.");
+
+        var list = new FlowLayoutPanel
+        {
+            AutoScroll = true,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Location = new Point(Pad, 98),
+            Size = new Size(ContentWidth, 288),
+            BackColor = Color.White
+        };
+        dialog.Controls.Add(list);
+
+        if (notebook.Pages.Count == 0)
+        {
+            list.Controls.Add(new Label
+            {
+                Text = "This notebook has no pages.",
+                Font = ModernTheme.Ui(10),
+                ForeColor = ModernTheme.Muted,
+                AutoSize = true,
+                Margin = new Padding(4, 8, 4, 8)
+            });
+        }
+        else
+        {
+            foreach (var page in notebook.Pages)
+            {
+                var hidden = isHidden(page);
+                var pageTitle = hidden ? "Locked page" : page.Title;
+                var openPage = new PillButton(pageTitle, Glyph.View, PillStyle.Soft)
+                {
+                    Width = ContentWidth - 24,
+                    Height = 42,
+                    AutoFit = false,
+                    Margin = new Padding(2, 2, 2, 6),
+                    AccessibleName = $"View {pageTitle}"
+                };
+                openPage.Click += (_, _) => ViewContent(owner, pageTitle,
+                    hidden ? "This page or its notebook is locked. Its content is hidden." : page.Content);
+                list.Controls.Add(openPage);
+            }
+        }
+
+        var close = new PillButton("Close", "", PillStyle.Filled)
+        {
+            AutoFit = false,
+            Size = new Size(104, 38),
+            Location = new Point(dialog.ClientSize.Width - Pad - 104, dialog.ClientSize.Height - 58)
+        };
+        close.Click += (_, _) => dialog.DialogResult = DialogResult.OK;
+        WireKeys(dialog, close);
+        dialog.Controls.Add(close);
+        dialog.ShowDialog(owner);
+    }
 
     /// <summary>Asks for a NEW password, typed twice, and validates it before closing.</summary>
     public static string? AskNewPassword(IWin32Window owner, string title)

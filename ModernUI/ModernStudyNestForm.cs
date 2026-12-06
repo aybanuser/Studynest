@@ -13,6 +13,7 @@ namespace StudyNest.ModernUI;
 internal sealed class ModernStudyNestForm : Form
 {
     private enum ViewKind { Notes, Study, Trash }
+    private enum TrashKind { Pages, Notebooks }
 
     private const int SidebarWidth = 236;
     private const int SidePanelWidth = 304;
@@ -26,6 +27,7 @@ internal sealed class ModernStudyNestForm : Form
     private Notebook selectedNotebook;
     private PageNote selectedPage;
     private ViewKind currentView = ViewKind.Notes;
+    private TrashKind currentTrashKind = TrashKind.Pages;
     private int sidebarShown = SidebarWidth;   // how much of the sidebar is visible right now (0 .. SidebarWidth)
     private bool sideShown = true;              // is the right panel visible (it hides itself on narrow windows)?
     private bool lightFrames;                   // true = a slide frame was slow, so the page contents wait until the slide ends
@@ -57,6 +59,7 @@ internal sealed class ModernStudyNestForm : Form
     private RoundedPanel reminderHost = null!;
     private Label reminderDateLabel = null!;
     private PillButton addReminderButton = null!;
+    private readonly ToolTip trashToolTip = new();
     private TextBox pageEditor = null!;
     private System.Windows.Forms.Timer sidebarTimer = null!;
     private System.Windows.Forms.Timer toastTimer = null!;
@@ -109,6 +112,7 @@ internal sealed class ModernStudyNestForm : Form
         sidebarTimer.Dispose();
         toastTimer.Dispose();
         searchTimer.Dispose();
+        trashToolTip.Dispose();
         base.OnFormClosed(e);
     }
 
@@ -297,7 +301,7 @@ internal sealed class ModernStudyNestForm : Form
 
     private void RefreshNotebooks()
     {
-        var books = service.Notebooks.ToList();
+        var books = service.GetActiveNotebooks().ToList();
         var existing = notebookList.Controls.OfType<SidebarItem>().ToList();
 
         // Same notebooks as before? Just update the rows that are already there (no rebuild, so no flicker).
@@ -317,7 +321,7 @@ internal sealed class ModernStudyNestForm : Form
         NativeUi.Freeze(notebookList);
         notebookList.SuspendLayout();
         ClearControls(notebookList);
-        foreach (var notebook in service.Notebooks)
+        foreach (var notebook in books)
         {
             var item = new SidebarItem(notebook.Name)
             {
@@ -502,7 +506,7 @@ internal sealed class ModernStudyNestForm : Form
     /// <summary>Refreshes the highlight list in the right panel.</summary>
     private void RefreshSide()
     {
-        var locked = locks.IsLocked(selectedNotebook); // LOCK: a locked notebook must not reveal its highlights
+        var locked = selectedNotebook.Deleted || locks.IsLocked(selectedNotebook); // Never show highlights from a trashed or locked notebook.
         var capacity = Math.Max(1, highlightHost.Height / 56); // how many 56px rows fit
         var pages = new List<PageNote>();
         if (!locked)
@@ -521,7 +525,7 @@ internal sealed class ModernStudyNestForm : Form
         {
             highlightHost.Controls.Add(new Label
             {
-                Text = locked ? "This notebook is locked." : "Highlight key text on a page and it will show up here.",
+                Text = selectedNotebook.Deleted ? "This notebook is in Trash." : locked ? "This notebook is locked." : "Highlight key text on a page and it will show up here.",
                 Font = ModernTheme.Ui(9.5f),
                 ForeColor = ModernTheme.Muted,
                 BackColor = Color.Transparent,
@@ -567,17 +571,40 @@ internal sealed class ModernStudyNestForm : Form
     {
         currentView = ViewKind.Notes;
         UpdateNav();
-        SetTitle(selectedNotebook.Name);
+        SetTitle(selectedNotebook.Deleted ? "All notes" : selectedNotebook.Name);
         RefreshSide();
         body.AutoScroll = false;
         layoutBody = null;
+
+        if (selectedNotebook.Deleted)
+        {
+            AddEmptyState("All notebooks are in Trash. Restore a notebook or create a new one.", 18);
+            return;
+        }
+
+        var moveNotebook = new PillButton("Move notebook to Trash", Glyph.Trash, PillStyle.Outline);
+        moveNotebook.Click += (_, _) =>
+        {
+            if (MessageBox.Show(this, "Move this notebook and its pages to Trash?", "Move Notebook to Trash",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            service.MoveToTrash(selectedNotebook);
+            var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
+            if (nextNotebook is not null)
+            {
+                selectedNotebook = nextNotebook;
+                selectedPage = service.GetFirstActivePage(nextNotebook);
+            }
+            RefreshNotebooks();
+            ShowPage();
+        };
 
         // LOCK: locked notebook -> show only the unlock card and stop. No page info is drawn, so nothing leaks.
         if (locks.IsLocked(selectedNotebook))
         {
             var notebookCard = lockUi.CreateLockedCard("notebook", selectedNotebook.Name, selectedNotebook, RefreshAll);
-            notebookCard.Location = new Point(2, 18);
-            body.Controls.Add(notebookCard);
+            moveNotebook.Location = new Point(Math.Max(2, body.ClientSize.Width - moveNotebook.Width - 2), 18);
+            notebookCard.Location = new Point(2, 70);
+            body.Controls.AddRange([moveNotebook, notebookCard]);
             return;
         }
 
@@ -614,7 +641,7 @@ internal sealed class ModernStudyNestForm : Form
         var addTab = new PageCard { AddMode = true, Size = new Size(96, 118), Margin = new Padding(0) };
         addTab.Click += (_, _) => { selectedPage = service.AddPage(selectedNotebook); ShowPage(); };
         tabs.Controls.Add(addTab);
-        body.Controls.AddRange([heading, addPage, notebookLock, tabs]);
+        body.Controls.AddRange([heading, addPage, notebookLock, moveNotebook, tabs]);
 
         int LayoutTop()
         {
@@ -622,6 +649,7 @@ internal sealed class ModernStudyNestForm : Form
             heading.Location = new Point(2, 8);
             addPage.Location = new Point(w - addPage.Width, 0);
             notebookLock.Location = new Point(addPage.Left - 10 - notebookLock.Width, 0);
+            moveNotebook.Location = new Point(notebookLock.Left - 10 - moveNotebook.Width, 0);
             tabs.SetBounds(0, 48, w, 142);
             return w;
         }
@@ -645,7 +673,14 @@ internal sealed class ModernStudyNestForm : Form
         AddTool(tools, "Highlight", FontStyle.Regular, () => pageEditor.SelectedText = $"=={pageEditor.SelectedText}==");
         AddTool(tools, "U", FontStyle.Underline, () => pageEditor.SelectedText = $"__{pageEditor.SelectedText}__");
         AddTool(tools, "Draw", FontStyle.Regular, AddDrawing, Glyph.Edit);
-        AddTool(tools, "Move to trash", FontStyle.Regular, () => { service.MoveToTrash(selectedPage); ShowPage(); }, Glyph.Trash);
+        AddTool(tools, "Move to trash", FontStyle.Regular, () =>
+        {
+            if (MessageBox.Show(this, "Are you sure you want to move this page to Trash?", "Move to Trash",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            service.MoveToTrash(selectedPage);
+            selectedPage = service.GetFirstActivePage(selectedNotebook);
+            ShowPage();
+        }, Glyph.Trash);
         // LOCK: menu button (Set password / Lock now / Remove lock) for this page, at the end of the toolbar.
         tools.Controls.Add(lockUi.CreateMenuButton("Page lock", "this page", selectedPage, RefreshAll));
 
@@ -830,7 +865,13 @@ internal sealed class ModernStudyNestForm : Form
         if (count == 0) AddEmptyState("No highlighted passages yet. Open a page and highlight key text.", 48);
     }
 
-    private void ShowTrash() => SwapBody(BuildTrashScreen);
+    private void ShowTrash() => ShowTrash(TrashKind.Pages);
+
+    private void ShowTrash(TrashKind kind)
+    {
+        currentTrashKind = kind;
+        SwapBody(BuildTrashScreen);
+    }
 
     private void BuildTrashScreen()
     {
@@ -842,23 +883,142 @@ internal sealed class ModernStudyNestForm : Form
         body.AutoScroll = true;
 
         var width = Math.Max(240, body.ClientSize.Width - 20);
-        var y = 6;
-        foreach (var page in service.GetTrash())
-        {
-            // LOCK: find the page's notebook, then show "Locked page" instead of the title if either one is locked.
-            var owner = service.Notebooks.First(n => n.Pages.Contains(page));
-            var title = locks.IsHidden(owner, page) ? "Locked page" : page.Title;
+        var notebooks = service.GetTrashNotebooks().ToList();
+        var pages = service.GetTrash().ToList();
+        var pagesTab = new PillButton($"Pages ({pages.Count})", "", currentTrashKind == TrashKind.Pages ? PillStyle.Filled : PillStyle.Soft);
+        var notebooksTab = new PillButton($"Notebooks ({notebooks.Count})", "", currentTrashKind == TrashKind.Notebooks ? PillStyle.Filled : PillStyle.Soft);
+        pagesTab.Location = new Point(2, 8);
+        notebooksTab.Location = new Point(pagesTab.Right + 8, 8);
+        pagesTab.Click += (_, _) => ShowTrash(TrashKind.Pages);
+        notebooksTab.Click += (_, _) => ShowTrash(TrashKind.Notebooks);
+        body.Controls.AddRange([pagesTab, notebooksTab]);
 
-            var row = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 18, Location = new Point(0, y), Size = new Size(width, 64), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            row.Controls.Add(new Label { Text = title, Font = ModernTheme.Ui(11, FontStyle.Bold), ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Location = new Point(24, 0), Size = new Size(width - 170, 64), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right });
-            var restore = new PillButton("Restore", Glyph.Undo, PillStyle.Soft) { Anchor = AnchorStyles.Top | AnchorStyles.Right };
-            restore.Location = new Point(width - 20 - restore.Width, 14);
-            restore.Click += (_, _) => { service.Restore(page); ShowTrash(); };
+        var y = 58;
+
+        void AddTrashRow(string title, string deleteAccessibleName, Action viewAction, Action restoreAction, Action deleteAction)
+        {
+            var view = new PillButton("", Glyph.View, PillStyle.Soft)
+            {
+                AccessibleName = "View content"
+            };
+            var restore = new PillButton("", Glyph.Undo, PillStyle.Soft)
+            {
+                AccessibleName = "Restore"
+            };
+            var delete = new PillButton("", Glyph.Trash, PillStyle.Outline)
+            {
+                AccessibleName = deleteAccessibleName
+            };
+            trashToolTip.SetToolTip(view, "View content");
+            trashToolTip.SetToolTip(restore, "Restore");
+            trashToolTip.SetToolTip(delete, "Delete permanently");
+
+            var stackedActions = width < 360;
+            var row = new RoundedPanel
+            {
+                Fill = Color.White,
+                BorderColor = ModernTheme.Line,
+                Radius = 18,
+                Location = new Point(0, y),
+                Size = new Size(width, stackedActions ? 112 : 64),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            var label = new Label
+            {
+                Text = title,
+                Font = ModernTheme.Ui(11, FontStyle.Bold),
+                ForeColor = ModernTheme.Ink,
+                BackColor = Color.Transparent,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Location = new Point(24, 0),
+                Size = new Size(stackedActions ? width - 48 : Math.Max(40, width - view.Width - restore.Width - delete.Width - 88), stackedActions ? 42 : 64),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            if (stackedActions)
+            {
+                view.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                restore.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                delete.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+                view.Location = new Point(24, 60);
+                restore.Location = new Point(view.Right + 8, 60);
+                delete.Location = new Point(restore.Right + 8, 60);
+            }
+            else
+            {
+                view.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                restore.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                delete.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+                var buttonLeft = width - 24 - view.Width - restore.Width - delete.Width - 16;
+                view.Location = new Point(buttonLeft, 14);
+                restore.Location = new Point(view.Right + 8, 14);
+                delete.Location = new Point(restore.Right + 8, 14);
+                label.Width = buttonLeft - 34;
+            }
+            row.Controls.Add(label);
+            view.Click += (_, _) => viewAction();
+            restore.Click += (_, _) => restoreAction();
+            delete.Click += (_, _) => deleteAction();
+            row.Controls.Add(view);
             row.Controls.Add(restore);
+            row.Controls.Add(delete);
             body.Controls.Add(row);
-            y += 76;
+            y += row.Height + 12;
         }
-        if (y == 6) AddEmptyState("Your trash is empty.", 6);
+
+        if (currentTrashKind == TrashKind.Notebooks)
+        {
+            foreach (var notebook in notebooks)
+            {
+                var title = locks.IsLocked(notebook) ? "Locked notebook" : notebook.Name;
+                AddTrashRow(title, "Permanently delete notebook", () =>
+                    ModernDialogs.ViewNotebookPages(this, notebook, title, page => locks.IsHidden(notebook, page)), () =>
+                {
+                    var selectRestoredNotebook = selectedNotebook.Deleted;
+                    service.Restore(notebook);
+                    if (selectRestoredNotebook)
+                    {
+                        selectedNotebook = notebook;
+                        selectedPage = service.GetFirstActivePage(notebook);
+                    }
+                    RefreshNotebooks();
+                    ShowTrash(TrashKind.Notebooks);
+                }, () =>
+                {
+                    if (MessageBox.Show(this, "Permanently delete this notebook and all its pages? This cannot be undone.", "Delete Notebook Permanently",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    service.PermanentlyDelete(notebook);
+                    ShowTrash(TrashKind.Notebooks);
+                });
+            }
+            if (notebooks.Count == 0) AddEmptyState("No deleted notebooks.", y);
+        }
+        else
+        {
+            foreach (var page in pages)
+            {
+                var owner = service.Notebooks.First(n => n.Pages.Contains(page));
+                var title = locks.IsHidden(owner, page) ? "Locked page" : page.Title;
+                AddTrashRow(title, "Permanently delete page", () =>
+                {
+                    var content = locks.IsHidden(owner, page)
+                        ? "This page or its notebook is locked. Its content is hidden."
+                        : page.Content;
+                    ModernDialogs.ViewContent(this, title, content);
+                }, () =>
+                {
+                    service.Restore(page);
+                    ShowTrash(TrashKind.Pages);
+                }, () =>
+                {
+                    if (MessageBox.Show(this, "Permanently delete this page? This cannot be undone.", "Delete Page Permanently",
+                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    service.PermanentlyDelete(page);
+                    ShowTrash(TrashKind.Pages);
+                });
+            }
+            if (pages.Count == 0) AddEmptyState("No deleted pages.", y);
+        }
     }
 
     /// <summary>A soft rounded card with a short message, for screens that have nothing to show.</summary>

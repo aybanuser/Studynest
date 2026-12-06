@@ -13,6 +13,7 @@ public sealed class Notebook : ILockable
     public string Name { get; }
     public string Initials { get; }
     public List<PageNote> Pages { get; } = [];
+    public bool Deleted { get; set; }
     /// <summary>Password data for this notebook. Locking a notebook hides all of its pages.</summary>
     public LockInfo Lock { get; } = new();
 }
