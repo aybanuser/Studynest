@@ -1,0 +1,264 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+using StudyNest.Models;
+
+namespace StudyNest.Services;
+
+/// <summary>
+/// Moves notebooks between the app's memory and the database file.
+///   LoadAll() - reads everything when the app starts
+///   SaveAll() - writes everything back
+/// It contains no rules and no UI. NotebookService decides WHEN to load and save.
+/// </summary>
+public sealed class NotebookRepository
+{
+    // Strokes don't have their own color or thickness yet (that comes with the Stroke class).
+    // Until then every line is saved with the app's pen color and width.
+    private static readonly int DefaultStrokeColor = Color.FromArgb(75, 92, 207).ToArgb();
+    private const double DefaultStrokeThickness = 3;
+
+    // =====================================================================
+    //  LOADING
+    // =====================================================================
+
+    /// <summary>
+    /// Reads every notebook with its pages, drawings and lines.
+    /// It runs only 4 queries in total, one per table, no matter how many pages there are.
+    /// (Asking the database once per page would be much slower with many pages.)
+    /// We read from the bottom up: lines first, then drawings, pages, notebooks,
+    /// so each level can be attached to the one above it.
+    /// </summary>
+    public List<Notebook> LoadAll()
+    {
+        using var connection = Database.Open();
+        var strokesByDrawing = LoadStrokes(connection);
+        var drawingsByPage = LoadDrawings(connection, strokesByDrawing);
+        var pagesByNotebook = LoadPages(connection, drawingsByPage);
+        return LoadNotebooks(connection, pagesByNotebook);
+    }
+
+    /// <summary>Every pen line, grouped by the drawing it belongs to.</summary>
+    private static Dictionary<long, List<List<Point>>> LoadStrokes(SqliteConnection connection)
+    {
+        var result = new Dictionary<long, List<List<Point>>>();
+        using var reader = Query(connection, "SELECT DrawingId, Points FROM Strokes ORDER BY Id;");
+        while (reader.Read())
+        {
+            var drawingId = reader.GetInt64(0);
+            var points = ParsePoints(reader.GetString(1));
+            GetOrAddList(result, drawingId).Add(points);
+        }
+        return result;
+    }
+
+    /// <summary>Every drawing, grouped by the page it belongs to.</summary>
+    private static Dictionary<long, List<DrawingBlock>> LoadDrawings(SqliteConnection connection, Dictionary<long, List<List<Point>>> strokesByDrawing)
+    {
+        var result = new Dictionary<long, List<DrawingBlock>>();
+        using var reader = Query(connection, "SELECT Id, PageId, X, Y, Width, Height FROM Drawings ORDER BY Id;");
+        while (reader.Read())
+        {
+            var drawing = new DrawingBlock
+            {
+                Id = reader.GetInt64(0),
+                Location = new Point(reader.GetInt32(2), reader.GetInt32(3)),
+                Size = new Size(reader.GetInt32(4), reader.GetInt32(5)),
+                // A drawing with no saved lines gets an empty list.
+                Strokes = strokesByDrawing.GetValueOrDefault(reader.GetInt64(0)) ?? [],
+            };
+            GetOrAddList(result, reader.GetInt64(1)).Add(drawing);
+        }
+        return result;
+    }
+
+    /// <summary>Every page, grouped by the notebook it belongs to.</summary>
+    private static Dictionary<long, List<PageNote>> LoadPages(SqliteConnection connection, Dictionary<long, List<DrawingBlock>> drawingsByPage)
+    {
+        var result = new Dictionary<long, List<PageNote>>();
+        using var reader = Query(connection,
+            "SELECT Id, NotebookId, Title, Content, IsDeleted, UpdatedAt, LockSalt, LockHash FROM Pages ORDER BY Id;");
+        while (reader.Read())
+        {
+            var page = new PageNote(reader.GetString(2), reader.GetString(3))
+            {
+                Id = reader.GetInt64(0),
+                Deleted = reader.GetInt64(4) == 1, // SQLite has no true/false type, so we store 1 or 0
+                UpdatedAt = DateTime.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            };
+            ReadLock(reader, 6, page.Lock);
+            if (drawingsByPage.TryGetValue(page.Id, out var drawings))
+                page.Drawings.AddRange(drawings);
+            GetOrAddList(result, reader.GetInt64(1)).Add(page);
+        }
+        return result;
+    }
+
+    private static List<Notebook> LoadNotebooks(SqliteConnection connection, Dictionary<long, List<PageNote>> pagesByNotebook)
+    {
+        var result = new List<Notebook>();
+        using var reader = Query(connection, "SELECT Id, Name, LockSalt, LockHash FROM Notebooks ORDER BY Id;");
+        while (reader.Read())
+        {
+            var id = reader.GetInt64(0);
+            var name = reader.GetString(1);
+
+            // A Notebook must be created with a first page, so take the first saved one
+            // (or a fresh page in the unlikely case that it has none).
+            var pages = pagesByNotebook.GetValueOrDefault(id) ?? [];
+            var firstPage = pages.Count > 0 ? pages[0] : new PageNote("First page", "");
+            var notebook = new Notebook(name, NotebookService.MakeInitials(name), firstPage) { Id = id };
+            for (int i = 1; i < pages.Count; i++)
+                notebook.Pages.Add(pages[i]);
+
+            ReadLock(reader, 2, notebook.Lock);
+            result.Add(notebook);
+        }
+        return result;
+    }
+
+    // =====================================================================
+    //  SAVING
+    // =====================================================================
+
+    /// <summary>
+    /// Writes every notebook to the database, replacing what was saved before.
+    ///
+    /// Why replace everything instead of only the changed parts? It is far simpler, and
+    /// simple code has fewer bugs. A student's notes are small, so this still takes only
+    /// milliseconds. Items keep their Id, so nothing gets renumbered.
+    ///
+    /// Everything happens inside a TRANSACTION: either ALL changes are saved, or (if
+    /// something fails halfway, e.g. the PC loses power) NONE are, and the old save stays.
+    /// So the file is never left half-written.
+    /// </summary>
+    public void SaveAll(IEnumerable<Notebook> notebooks)
+    {
+        using var connection = Database.Open();
+        using var transaction = connection.BeginTransaction();
+
+        // Deleting the notebooks also deletes their pages, drawings and lines,
+        // because the tables were created with ON DELETE CASCADE.
+        Execute(connection, transaction, "DELETE FROM Notebooks;");
+
+        foreach (var notebook in notebooks)
+        {
+            notebook.Id = Insert(connection, transaction,
+                "INSERT INTO Notebooks (Id, Name, LockSalt, LockHash) VALUES ($id, $name, $salt, $hash) RETURNING Id;",
+                ("$id", IdOrNull(notebook.Id)), ("$name", notebook.Name),
+                ("$salt", notebook.Lock.Salt), ("$hash", notebook.Lock.Hash));
+
+            foreach (var page in notebook.Pages)
+                SavePage(connection, transaction, notebook.Id, page);
+        }
+
+        transaction.Commit(); // nothing is really saved until this line runs
+    }
+
+    private static void SavePage(SqliteConnection connection, SqliteTransaction transaction, long notebookId, PageNote page)
+    {
+        page.Id = Insert(connection, transaction,
+            """
+            INSERT INTO Pages (Id, NotebookId, Title, Content, IsDeleted, UpdatedAt, LockSalt, LockHash)
+            VALUES ($id, $notebookId, $title, $content, $deleted, $updated, $salt, $hash) RETURNING Id;
+            """,
+            ("$id", IdOrNull(page.Id)), ("$notebookId", notebookId),
+            ("$title", page.Title), ("$content", page.Content),
+            ("$deleted", page.Deleted ? 1 : 0),
+            ("$updated", page.UpdatedAt.ToString("o", CultureInfo.InvariantCulture)), // "o" = a standard date format that reads back exactly
+            ("$salt", page.Lock.Salt), ("$hash", page.Lock.Hash));
+
+        foreach (var drawing in page.Drawings)
+        {
+            drawing.Id = Insert(connection, transaction,
+                "INSERT INTO Drawings (Id, PageId, X, Y, Width, Height) VALUES ($id, $pageId, $x, $y, $w, $h) RETURNING Id;",
+                ("$id", IdOrNull(drawing.Id)), ("$pageId", page.Id),
+                ("$x", drawing.Location.X), ("$y", drawing.Location.Y),
+                ("$w", drawing.Size.Width), ("$h", drawing.Size.Height));
+
+            foreach (var stroke in drawing.Strokes)
+            {
+                Insert(connection, transaction,
+                    "INSERT INTO Strokes (DrawingId, Color, Thickness, Points) VALUES ($drawingId, $color, $thickness, $points) RETURNING Id;",
+                    ("$drawingId", drawing.Id), ("$color", DefaultStrokeColor),
+                    ("$thickness", DefaultStrokeThickness), ("$points", FormatPoints(stroke)));
+            }
+        }
+    }
+
+    // =====================================================================
+    //  SMALL HELPERS
+    // =====================================================================
+
+    /// <summary>Runs a SELECT and returns a reader to go through the rows one by one.</summary>
+    private static SqliteDataReader Query(SqliteConnection connection, string sql)
+    {
+        var command = connection.CreateCommand();
+        command.CommandText = sql;
+        // The caller disposes the reader ("using"). The command is cleaned up when
+        // LoadAll's connection closes, which frees every command made on it.
+        return command.ExecuteReader();
+    }
+
+    /// <summary>Runs a command that changes data and returns nothing.</summary>
+    private static void Execute(SqliteConnection connection, SqliteTransaction transaction, string sql)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction; // commands must join the open transaction
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// Runs an INSERT ... RETURNING Id and gives back the new row's Id.
+    /// Values are passed as PARAMETERS ($name), never glued into the SQL text.
+    /// That way a page titled  Bob's "notes"  can't break the SQL (and can't be used for SQL injection).
+    /// </summary>
+    private static long Insert(SqliteConnection connection, SqliteTransaction transaction, string sql, params (string Name, object? Value)[] values)
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = sql;
+        foreach (var (name, value) in values)
+            command.Parameters.AddWithValue(name, value ?? DBNull.Value); // C# null must become database NULL
+        return (long)command.ExecuteScalar()!;
+    }
+
+    /// <summary>Id 0 means "new", so we send NULL and SQLite picks the next free number.</summary>
+    private static object? IdOrNull(long id) => id == 0 ? null : id;
+
+    /// <summary>Reads the two password columns (salt, hash) into a LockInfo.</summary>
+    private static void ReadLock(SqliteDataReader reader, int saltColumn, LockInfo lockInfo)
+    {
+        lockInfo.Salt = reader.IsDBNull(saltColumn) ? null : reader.GetFieldValue<byte[]>(saltColumn);
+        lockInfo.Hash = reader.IsDBNull(saltColumn + 1) ? null : reader.GetFieldValue<byte[]>(saltColumn + 1);
+    }
+
+    /// <summary>Turns a line's points into text like "10,20;11,22;13,25".</summary>
+    private static string FormatPoints(List<Point> points)
+    {
+        return string.Join(";", points.Select(p => p.X.ToString(CultureInfo.InvariantCulture) + "," + p.Y.ToString(CultureInfo.InvariantCulture)));
+    }
+
+    /// <summary>Turns text like "10,20;11,22" back into points.</summary>
+    private static List<Point> ParsePoints(string text)
+    {
+        var points = new List<Point>();
+        foreach (var pair in text.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = pair.Split(',');
+            points.Add(new Point(int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture)));
+        }
+        return points;
+    }
+
+    /// <summary>Returns the list stored under this key, creating an empty one the first time.</summary>
+    private static List<T> GetOrAddList<T>(Dictionary<long, List<T>> dictionary, long key)
+    {
+        if (!dictionary.TryGetValue(key, out var list))
+        {
+            list = [];
+            dictionary[key] = list;
+        }
+        return list;
+    }
+}

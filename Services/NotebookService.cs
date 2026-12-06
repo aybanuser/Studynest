@@ -5,6 +5,7 @@ namespace StudyNest.Services;
 /// <summary>
 /// All the app's rules and data in one place. It never touches a window or a control,
 /// so it can be tested from a plain console project.
+/// It loads the notebooks from the database when it is created, and saves them when Save() is called.
 /// </summary>
 public sealed class NotebookService
 {
@@ -20,9 +21,9 @@ public sealed class NotebookService
 
     public Notebook AddNotebook(string name)
     {
-        var initials = name[..Math.Min(2, name.Length)].ToUpperInvariant();
-        var notebook = new Notebook(name, initials, new PageNote("First page", "Start writing your notes here."));
+        var notebook = new Notebook(name, MakeInitials(name), new PageNote("First page", "Start writing your notes here."));
         Notebooks.Add(notebook);
+        Changed?.Invoke(); // "?." means: only call it if someone is listening
         return notebook;
     }
 
@@ -30,6 +31,7 @@ public sealed class NotebookService
     {
         var page = new PageNote("Untitled page", "Start writing your notes here.");
         notebook.Pages.Add(page);
+        Changed?.Invoke();
         return page;
     }
 
@@ -84,4 +86,12 @@ public sealed class NotebookService
         }
         return null;
     }
+
+    /// <summary>The notebooks a brand-new user starts with.</summary>
+    private static List<Notebook> CreateSampleNotebooks() =>
+    [
+        new("Computer Science", "CS", new("Binary Search Trees", "Review traversal, balancing, and common operations.")),
+        new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
+        new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
+    ];
 }

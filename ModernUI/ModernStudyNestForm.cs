@@ -24,6 +24,12 @@ internal sealed class ModernStudyNestForm : Form
     private readonly LockService locks = new();
     private readonly ModernLockUi lockUi;
 
+    // AUTO-SAVE: after a change we wait 1.5 seconds, then save once.
+    // If the user keeps typing, the wait restarts, so we save once after they pause
+    // instead of on every key press.
+    private readonly System.Windows.Forms.Timer saveTimer = new() { Interval = 1500 };
+    private bool hasUnsavedChanges;
+
     private Notebook selectedNotebook;
     private PageNote selectedPage;
     private ViewKind currentView = ViewKind.Notes;
@@ -68,7 +74,7 @@ internal sealed class ModernStudyNestForm : Form
     public ModernStudyNestForm()
     {
         selectedNotebook = service.Notebooks[0];
-        selectedPage = selectedNotebook.Pages[0];
+        selectedPage = service.GetFirstActivePage(selectedNotebook); // skip pages that are in Trash
         Text = "StudyNest";
         Font = ModernTheme.Ui(10);
         BackColor = ModernTheme.Lavender;
@@ -79,6 +85,9 @@ internal sealed class ModernStudyNestForm : Form
         KeyPreview = true; // lets the form see Ctrl+S before any control does
         KeyDown += StudyNestForm_KeyDown;
         lockUi = new ModernLockUi(locks, this); // must be created before BuildShell/ShowPage use it
+        service.Changed += MarkChanged; // new page, trash, restore, new notebook
+        locks.Changed += MarkChanged;   // password set or removed
+        saveTimer.Tick += (_, _) => SaveNow();
         BuildShell();
         RefreshNotebooks();
         ShowPage();
@@ -107,8 +116,16 @@ internal sealed class ModernStudyNestForm : Form
         g.DrawEllipse(ring, rect.Right - 46, rect.Bottom - 24, 20, 20);
     }
 
+    /// <summary>Saves any last changes before the window closes, so nothing is lost.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (hasUnsavedChanges) SaveNow();
+        base.OnFormClosing(e);
+    }
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        saveTimer.Dispose();
         sidebarTimer.Dispose();
         toastTimer.Dispose();
         searchTimer.Dispose();
@@ -127,10 +144,38 @@ internal sealed class ModernStudyNestForm : Form
         }
     }
 
+    /// <summary>Ctrl+S: save right away instead of waiting for auto-save.</summary>
     private void SaveCurrentPage()
     {
-        // Data is bound to selectedPage.Content (set on TextChanged), so no explicit service call is needed.
-        ShowToast("Page saved");
+        SaveNow();
+        ShowToast("Saved");
+    }
+
+    // ---------------------------------------------------------------- saving
+
+    /// <summary>Call after any change. It (re)starts the 1.5-second wait before auto-saving.</summary>
+    private void MarkChanged()
+    {
+        hasUnsavedChanges = true;
+        saveTimer.Stop();  // restart the wait...
+        saveTimer.Start(); // ...so typing doesn't trigger a save on every key
+    }
+
+    /// <summary>Writes everything to the database now.</summary>
+    private void SaveNow()
+    {
+        saveTimer.Stop();
+        try
+        {
+            service.Save();
+            hasUnsavedChanges = false;
+        }
+        catch (Exception ex)
+        {
+            // Never crash because of a save problem. Keep the changes in memory and tell the user.
+            // hasUnsavedChanges stays true, so the next change or closing the window tries again.
+            ShowToast("Couldn't save: " + ex.Message);
+        }
     }
 
     // ---------------------------------------------------------------- building the shell
@@ -697,7 +742,12 @@ internal sealed class ModernStudyNestForm : Form
             Dock = DockStyle.Fill
         };
         editor.Text = page0.Content;
-        editor.TextChanged += (_, _) => page0.Content = editor.Text;
+        editor.TextChanged += (_, _) =>
+        {
+            page0.Content = editor.Text;
+            page0.UpdatedAt = DateTime.Now;
+            MarkChanged();
+        };
         pageEditor = editor;
         var editorCard = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 22, Padding = new Padding(24, 20, 20, 16) };
         editorCard.Controls.Add(editor);
@@ -706,12 +756,12 @@ internal sealed class ModernStudyNestForm : Form
         body.Controls.AddRange([title, tools, editorCard, tip]);
 
         // ---- saved drawings: small previews below the notepad. Click one to edit it.
-        var blocks = DrawingStore.Get(selectedPage);
+        var blocks = selectedPage.Drawings;
         Label? drawLabel = null;
         var previews = new List<RoundedPanel>();
         if (blocks.Count > 0)
         {
-            drawLabel = new Label { Text = $"Saved drawings ({blocks.Count}/{DrawingStore.MaxPerPage})  \u00B7  click one to edit", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9, FontStyle.Bold), AutoSize = true };
+            drawLabel = new Label { Text = $"Saved drawings ({blocks.Count}/{PageNote.MaxDrawings})  \u00B7  click one to edit", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9, FontStyle.Bold), AutoSize = true };
             body.Controls.Add(drawLabel);
             foreach (var block in blocks)
             {
@@ -742,7 +792,7 @@ internal sealed class ModernStudyNestForm : Form
                 // Always 3 equal slots, filled from the left, so the previews keep the same size as you add more.
                 const int previewHeight = 120;
                 const int gap = 12;
-                var previewWidth = (w - gap * (DrawingStore.MaxPerPage - 1)) / DrawingStore.MaxPerPage;
+                var previewWidth = (w - gap * (PageNote.MaxDrawings - 1)) / PageNote.MaxDrawings;
                 var previewTop = tipTop - 8 - previewHeight;
                 for (var i = 0; i < previews.Count; i++)
                     previews[i].SetBounds(i * (previewWidth + gap), previewTop, previewWidth, previewHeight);
@@ -765,12 +815,12 @@ internal sealed class ModernStudyNestForm : Form
         }));
     }
 
-    /// <summary>"Draw" button: opens the drawing window for a NEW drawing (at most DrawingStore.MaxPerPage per page).</summary>
+    /// <summary>"Draw" button: opens the drawing window for a NEW drawing (at most PageNote.MaxDrawings per page).</summary>
     private void AddDrawing()
     {
-        if (DrawingStore.Get(selectedPage).Count >= DrawingStore.MaxPerPage)
+        if (selectedPage.Drawings.Count >= PageNote.MaxDrawings)
         {
-            ShowToast($"Maximum of {DrawingStore.MaxPerPage} drawings per page");
+            ShowToast($"Maximum of {PageNote.MaxDrawings} drawings per page");
             return;
         }
         EditDrawing(null);
@@ -782,7 +832,7 @@ internal sealed class ModernStudyNestForm : Form
     /// </summary>
     private void EditDrawing(DrawingBlock? block)
     {
-        var blocks = DrawingStore.Get(selectedPage);
+        var blocks = selectedPage.Drawings;
         using var dialog = new DrawingDialog(block?.Strokes ?? new List<List<Point>>());
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
@@ -799,7 +849,7 @@ internal sealed class ModernStudyNestForm : Form
         {
             block.Strokes = dialog.Strokes;
         }
-        DrawingStore.Sync(selectedPage, blocks);
+        MarkChanged(); // the page's drawings changed, so save
         ShowPage(); // rebuild so the previews below the notepad are up to date
     }
 
@@ -1049,7 +1099,7 @@ internal sealed class ModernStudyNestForm : Form
         var name = ModernDialogs.Prompt(this, "New notebook", "Name your subject notebook:", "New Subject", "Create");
         if (string.IsNullOrWhiteSpace(name)) return;
         selectedNotebook = service.AddNotebook(name);
-        selectedPage = selectedNotebook.Pages[0];
+        selectedPage = service.GetFirstActivePage(selectedNotebook); // skip pages that are in Trash
         RefreshNotebooks();
         ShowPage();
     }

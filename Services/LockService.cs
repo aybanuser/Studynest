@@ -21,6 +21,9 @@ public sealed class LockService
     // HashSet compares by reference here, so each page/notebook object is tracked on its own.
     private readonly HashSet<ILockable> unlocked = [];
 
+    /// <summary>Raised when a password is set or removed, so the window knows to save.</summary>
+    public event Action? Changed;
+
     /// <summary>Does this item have a password at all? (Used for the 🔒 icons.)</summary>
     public bool HasLock(ILockable item) => item.Lock.IsSet;
 
@@ -37,6 +40,7 @@ public sealed class LockService
         item.Lock.Salt = salt;
         item.Lock.Hash = Hash(password, salt);
         unlocked.Add(item); // the user just typed the password, so don't lock them out right away
+        Changed?.Invoke();
     }
 
     /// <summary>Checks the password. If correct, the item stays unlocked for this session.</summary>
@@ -57,6 +61,7 @@ public sealed class LockService
         if (!Matches(item, password)) return false;
         item.Lock.Clear();
         unlocked.Remove(item);
+        Changed?.Invoke();
         return true;
     }
 
