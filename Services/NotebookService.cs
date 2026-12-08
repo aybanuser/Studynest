@@ -94,4 +94,9 @@ public sealed class NotebookService
         new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
         new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
     ];
+
+    internal static string MakeInitials(string name)
+    {
+        throw new NotImplementedException();
+    }
 }
