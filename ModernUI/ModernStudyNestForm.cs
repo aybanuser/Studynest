@@ -18,6 +18,7 @@ internal sealed class ModernStudyNestForm : Form
     private const int SidebarWidth = 236;
     private const int SidePanelWidth = 304;
     private const int ShellInset = 24;
+    private const int BodyPad = 32;     // space between the workspace edge and the page contents
     private const int HighlightTop = 506;
 
     private readonly NotebookService service = new();
@@ -36,7 +37,8 @@ internal sealed class ModernStudyNestForm : Form
     private TrashKind currentTrashKind = TrashKind.Pages;
     private int sidebarShown = SidebarWidth;   // how much of the sidebar is visible right now (0 .. SidebarWidth)
     private bool sideShown = true;              // is the right panel visible (it hides itself on narrow windows)?
-    private bool lightFrames;                   // true = a slide frame was slow, so the page contents wait until the slide ends
+    private bool sliding;                       // true while the sidebar slides: the page contents are NOT re-laid out until it ends
+    private int slideBodyWidth;                 // the page width the slide will end at (the page is laid out at this width once)
     private string lastSideSignature = "";      // lets RefreshSide skip rebuilding when nothing changed
     private bool sidebarOpen = true;
     private int animFrom, animTo;      // sidebar width at the start / end of the slide
@@ -92,6 +94,26 @@ internal sealed class ModernStudyNestForm : Form
         BuildShell();
         RefreshNotebooks();
         ShowPage();
+    }
+
+    // ---------------------------------------------------------------- anti-flicker
+
+    /// <summary>
+    /// FLICKER FIX. Normally Windows paints the window one control at a time: first the purple shell,
+    /// then the white workspace, then every card, button and text box on top. For a split second you
+    /// can see the half-painted steps, which looks like the whole window flickering.
+    /// WS_EX_COMPOSITED tells Windows to paint EVERYTHING into a hidden image first and then show the
+    /// finished image in one go (double-buffering for the whole window, not just one control).
+    /// </summary>
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            const int WS_EX_COMPOSITED = 0x02000000;
+            var cp = base.CreateParams;
+            cp.ExStyle |= WS_EX_COMPOSITED;
+            return cp;
+        }
     }
 
     // ---------------------------------------------------------------- window background
@@ -193,7 +215,8 @@ internal sealed class ModernStudyNestForm : Form
         sidebarHost.Controls.Add(sidebar);
         shell.Controls.Add(workspace);
 
-        sidebarTimer = new System.Windows.Forms.Timer { Interval = 8 };
+        // Windows timers can't tick faster than about every 15 ms, so asking for 8 ms only made frames uneven.
+        sidebarTimer = new System.Windows.Forms.Timer { Interval = 15 };
         sidebarTimer.Tick += (_, _) => AnimateSidebar();
         toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visible = false; };
@@ -208,7 +231,7 @@ internal sealed class ModernStudyNestForm : Form
         sidebar.Resize += (_, _) => LayoutSidebar();
         workspace.Resize += (_, _) => LayoutWorkspace();
         side.Resize += (_, _) => LayoutSide();
-        body.Resize += (_, _) => { if (!lightFrames) layoutBody?.Invoke(); };
+        body.Resize += (_, _) => { if (!sliding) layoutBody?.Invoke(); };
         LayoutShell();
     }
 
@@ -257,36 +280,43 @@ internal sealed class ModernStudyNestForm : Form
         animFrom = sidebarShown;
         animTo = sidebarOpen ? SidebarWidth : 0;
         animStart = Environment.TickCount64;
-        lightFrames = false;
         PlaceSide(InnerBounds()); // decide now whether the right panel fits at the final size
+
+        // JANK FIX: lay out the page ONCE, at the width it will have when the slide ends,
+        // and then don't touch it while sliding. Before, the whole page (cards, editor, drawings)
+        // was re-laid out on every frame, which made frames slow and uneven, and then the page
+        // "snapped" into place at the end.
+        var finalWidth = FinalWorkspaceWidth();
+        var finalMain = sideShown ? finalWidth - SidePanelWidth - 12 : finalWidth;
+        slideBodyWidth = Math.Max(0, finalMain - BodyPad * 2);
+        sliding = false;
+        body.Width = slideBodyWidth; // fires body.Resize, which lays the page out at its final width
+        sliding = true;              // from now on, size changes only clip the page; they don't re-lay it out
+
         sidebarTimer.Start();
-        AnimateSidebar();         // draw the first frame right away, so pressing the button reacts instantly
+        AnimateSidebar();            // draw the first frame right away, so pressing the button reacts instantly
     }
 
     /// <summary>
     /// Time-based slide with an ease-out curve. The sidebar and the workspace's left edge move together (a smooth "push").
-    /// If a frame turns out slow, the page contents stop re-laying out until the slide ends, so the motion stays smooth.
+    /// Only a few controls move per frame (sidebar, workspace, header); the page contents stay put until the end.
     /// </summary>
     private void AnimateSidebar()
     {
-        var frame = System.Diagnostics.Stopwatch.StartNew();
         var t = Math.Min(1.0, (Environment.TickCount64 - animStart) / (double)AnimMs);
         var eased = 1 - Math.Pow(1 - t, 3);
-        var last = t >= 1;
-        if (last) lightFrames = false;
 
         sidebarShown = (int)Math.Round(animFrom + (animTo - animFrom) * eased);
         var inner = InnerBounds();
         PlaceSidebar(inner);
         PlaceWorkspace(inner);
 
-        if (last)
+        if (t >= 1)
         {
             sidebarTimer.Stop();
-            layoutBody?.Invoke(); // final, full layout of the page
-            return;
+            sliding = false;
+            LayoutWorkspace(); // final size; re-lays out the page only if its size really changed (e.g. window resized mid-slide)
         }
-        if (frame.ElapsedMilliseconds > 35) lightFrames = true;
     }
 
     /// <summary>The workspace width at rest (used to decide whether the right panel fits).</summary>
@@ -437,13 +467,17 @@ internal sealed class ModernStudyNestForm : Form
         var h = workspace.Height;
         var mainWidth = sideShown ? w - SidePanelWidth - 12 : w;
 
-        const int pad = 32;
+        const int pad = BodyPad;
         toggle.Location = new Point(pad - 8, 22);
         var searchWidth = Math.Min(290, Math.Max(160, mainWidth / 3));
         search.SetBounds(mainWidth - pad - searchWidth, 22, searchWidth, 42);
         var titleLeft = toggle.Right + 14;
         titleLabel.SetBounds(titleLeft, 22, Math.Max(0, search.Left - 14 - titleLeft), 42);
-        body.SetBounds(pad, 86, Math.Max(0, mainWidth - pad * 2), Math.Max(0, h - 86 - 18));
+        var bodyWidth = Math.Max(0, mainWidth - pad * 2);
+        // While sliding, the page was already laid out at its final width (see ToggleSidebar).
+        // Keeping body no wider than that means it only clips/reveals the page instead of re-laying it out.
+        if (sliding) bodyWidth = Math.Min(bodyWidth, slideBodyWidth);
+        body.SetBounds(pad, 86, bodyWidth, Math.Max(0, h - 86 - 18));
         toast.Location = new Point((w - toast.Width) / 2, Math.Max(0, h - 76));
     }
 
@@ -1115,7 +1149,7 @@ internal sealed class ModernStudyNestForm : Form
     {
         var old = body;
         var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
-        fresh.Resize += (_, _) => { if (!lightFrames) layoutBody?.Invoke(); };
+        fresh.Resize += (_, _) => { if (!sliding) layoutBody?.Invoke(); };
         body = fresh;
         layoutBody = null;
         workspace.Controls.Add(fresh);
