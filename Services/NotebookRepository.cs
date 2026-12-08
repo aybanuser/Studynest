@@ -33,7 +33,8 @@ public sealed class NotebookRepository
         using var connection = Database.Open();
         var strokesByDrawing = LoadStrokes(connection);
         var drawingsByPage = LoadDrawings(connection, strokesByDrawing);
-        var pagesByNotebook = LoadPages(connection, drawingsByPage);
+        var marksByPage = LoadMarks(connection);
+        var pagesByNotebook = LoadPages(connection, drawingsByPage, marksByPage);
         return LoadNotebooks(connection, pagesByNotebook);
     }
 
@@ -71,8 +72,24 @@ public sealed class NotebookRepository
         return result;
     }
 
+    /// <summary>Every piece of formatting (bold, highlight, ...), grouped by the page it belongs to.</summary>
+    private static Dictionary<long, List<Mark>> LoadMarks(SqliteConnection connection)
+    {
+        var result = new Dictionary<long, List<Mark>>();
+        using var reader = Query(connection, "SELECT PageId, MarkType, Start, Length FROM Marks ORDER BY Id;");
+        while (reader.Read())
+        {
+            // MarkType is saved as text ("bold", "highlight", ...). Skip anything we don't recognise
+            // instead of crashing (e.g. a type added by a newer version of the app).
+            if (!Enum.TryParse<MarkType>(reader.GetString(1), ignoreCase: true, out var type)) continue;
+            GetOrAddList(result, reader.GetInt64(0)).Add(new Mark(type, reader.GetInt32(2), reader.GetInt32(3)));
+        }
+        return result;
+    }
+
     /// <summary>Every page, grouped by the notebook it belongs to.</summary>
-    private static Dictionary<long, List<PageNote>> LoadPages(SqliteConnection connection, Dictionary<long, List<DrawingBlock>> drawingsByPage)
+    private static Dictionary<long, List<PageNote>> LoadPages(SqliteConnection connection,
+        Dictionary<long, List<DrawingBlock>> drawingsByPage, Dictionary<long, List<Mark>> marksByPage)
     {
         var result = new Dictionary<long, List<PageNote>>();
         using var reader = Query(connection,
@@ -88,6 +105,8 @@ public sealed class NotebookRepository
             ReadLock(reader, 6, page.Lock);
             if (drawingsByPage.TryGetValue(page.Id, out var drawings))
                 page.Drawings.AddRange(drawings);
+            if (marksByPage.TryGetValue(page.Id, out var marks))
+                page.Marks.AddRange(marks);
             GetOrAddList(result, reader.GetInt64(1)).Add(page);
         }
         return result;
@@ -170,6 +189,16 @@ public sealed class NotebookRepository
             ("$deletedAt", FormatDate(page.DeletedAt)),
             ("$updated", page.UpdatedAt.ToString("o", CultureInfo.InvariantCulture)), // "o" = a standard date format that reads back exactly
             ("$salt", page.Lock.Salt), ("$hash", page.Lock.Hash));
+
+        // The page's formatting. Deleting the page (or its notebook) deletes these too (ON DELETE CASCADE).
+        foreach (var mark in page.Marks)
+        {
+            if (mark.Length <= 0) continue; // nothing to save
+            Insert(connection, transaction,
+                "INSERT INTO Marks (PageId, MarkType, Start, Length) VALUES ($pageId, $type, $start, $length) RETURNING Id;",
+                ("$pageId", page.Id), ("$type", mark.Type.ToString().ToLowerInvariant()),
+                ("$start", mark.Start), ("$length", mark.Length));
+        }
 
         foreach (var drawing in page.Drawings)
         {

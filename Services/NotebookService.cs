@@ -15,7 +15,7 @@ public sealed class NotebookService
     /// How long items stay in Trash before they are erased for good (like Google Drive and Windows' Recycle Bin).
     /// Until then the user can restore them. Set it to 0 to keep Trash forever.
     /// </summary>
-    public const int TrashDays = 30;
+    public static readonly int TrashDays = 30; // "static readonly" (not const) so the "0 = keep forever" check doesn't trigger warning CS0162
 
     /// <summary>All notebooks (including the ones in Trash), loaded from the database.</summary>
     public List<Notebook> Notebooks { get; }
@@ -31,6 +31,11 @@ public sealed class NotebookService
         Database.CreateTables(); // safe to call every time: it only creates what is missing
         Notebooks = repository.LoadAll();
         var changed = PurgeOldTrash(); // erase what has been in Trash longer than TrashDays
+
+        // Pages written with the old toolbar contain symbols like **bold** or ==highlight==.
+        // Turn them into real formatting once; after the save below they are gone for good.
+        foreach (var page in Notebooks.SelectMany(n => n.Pages))
+            if (OldMarkupConverter.Convert(page)) changed = true;
 
         // Very first start (or everything was erased): add the sample notebooks.
         if (Notebooks.Count == 0)

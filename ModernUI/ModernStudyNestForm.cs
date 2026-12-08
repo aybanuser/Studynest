@@ -77,7 +77,9 @@ internal sealed class ModernStudyNestForm : Form
     private Label reminderDateLabel = null!;
     private PillButton addReminderButton = null!;
     private readonly ToolTip trashToolTip = new();
-    private TextBox pageEditor = null!;
+    // The page editor that is on screen right now, and the page it shows (both null on other screens).
+    private RichTextBox? pageEditor;
+    private PageNote? editorPage;
     private System.Windows.Forms.Timer sidebarTimer = null!;
     private System.Windows.Forms.Timer toastTimer = null!;
     private System.Windows.Forms.Timer searchTimer = null!;
@@ -206,6 +208,7 @@ internal sealed class ModernStudyNestForm : Form
         saveTimer.Stop();
         try
         {
+            SyncEditorMarks(); // copy the editor's bold/highlight/... into the page before saving
             service.Save();
             hasUnsavedChanges = false;
         }
@@ -215,6 +218,19 @@ internal sealed class ModernStudyNestForm : Form
             // hasUnsavedChanges stays true, so the next change or closing the window tries again.
             ShowToast("Couldn't save: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Copies the formatting shown in the editor into editorPage.Marks.
+    /// (The text is copied on every key press by TextChanged; formatting is read here, just before
+    /// saving or leaving the page, because reading it takes a little more work.)
+    /// </summary>
+    private void SyncEditorMarks()
+    {
+        if (pageEditor is null || pageEditor.IsDisposed || editorPage is null) return;
+        var marks = RichTextFormatting.ReadMarks(pageEditor);
+        editorPage.Marks.Clear();
+        editorPage.Marks.AddRange(marks);
     }
 
     // ---------------------------------------------------------------- building the shell
@@ -774,7 +790,7 @@ internal sealed class ModernStudyNestForm : Form
 
         // Nothing changed since last time? Leave the list alone (no rebuild, so no flicker).
         var signature = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(selectedNotebook) + "|" + locked + "|" + capacity + "|" +
-                        string.Join("|", pages.Select(p => p.Title + "\u0001" + p.StudyText));
+                        string.Join("|", pages.Select(p => p.Title + "\u0001" + p.HighlightedText));
         if (signature == lastSideSignature) return;
         lastSideSignature = signature;
 
@@ -803,7 +819,7 @@ internal sealed class ModernStudyNestForm : Form
             {
                 Letter = FirstLetter(page.Title),
                 Title = page.Title,
-                Subtitle = Snippet(page.StudyText),
+                Subtitle = Snippet(page.HighlightedText), // the highlighted words, not the whole page
                 AccentIndex = i,
                 Location = new Point(0, i * 56),
                 Size = new Size(SidePanelWidth - 24, 52)
@@ -936,10 +952,18 @@ internal sealed class ModernStudyNestForm : Form
         // ---- title + formatting toolbar
         var title = new Label { Text = selectedPage.Title, Font = ModernTheme.Ui(26, FontStyle.Bold), ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
         var tools = new FlowLayoutPanel { WrapContents = false, BackColor = Color.White };
-        AddTool(tools, "B", FontStyle.Bold, () => pageEditor.SelectedText = $"**{pageEditor.SelectedText}**");
-        AddTool(tools, "I", FontStyle.Italic, () => pageEditor.SelectedText = $"_{pageEditor.SelectedText}_");
-        AddTool(tools, "Highlight", FontStyle.Regular, () => pageEditor.SelectedText = $"=={pageEditor.SelectedText}==");
-        AddTool(tools, "U", FontStyle.Underline, () => pageEditor.SelectedText = $"__{pageEditor.SelectedText}__");
+        // FORMATTING: each button switches its style on/off for the selected text (real formatting, no symbols).
+        var formatButtons = new Dictionary<MarkType, PillButton>
+        {
+            [MarkType.Bold] = AddTool(tools, "B", FontStyle.Bold, () => ApplyFormat(MarkType.Bold)),
+            [MarkType.Italic] = AddTool(tools, "I", FontStyle.Italic, () => ApplyFormat(MarkType.Italic)),
+            [MarkType.Highlight] = AddTool(tools, "Highlight", FontStyle.Regular, () => ApplyFormat(MarkType.Highlight)),
+            [MarkType.Underline] = AddTool(tools, "U", FontStyle.Underline, () => ApplyFormat(MarkType.Underline)),
+        };
+        trashToolTip.SetToolTip(formatButtons[MarkType.Bold], "Bold (Ctrl+B)");
+        trashToolTip.SetToolTip(formatButtons[MarkType.Italic], "Italic (Ctrl+I)");
+        trashToolTip.SetToolTip(formatButtons[MarkType.Highlight], "Highlight (Ctrl+H)");
+        trashToolTip.SetToolTip(formatButtons[MarkType.Underline], "Underline (Ctrl+U)");
         AddTool(tools, "Draw", FontStyle.Regular, AddDrawing, Glyph.Edit);
         AddTool(tools, "Move to trash", FontStyle.Regular, () =>
         {
@@ -964,28 +988,41 @@ internal sealed class ModernStudyNestForm : Form
 
         // ---- the editor, inside a rounded white card
         var page0 = selectedPage;
-        var editor = new TextBox
+        // A RichTextBox (not a TextBox) can show bold, italic, underline and highlight colors.
+        var editor = new RichTextBox
         {
-            Multiline = true,
-            ScrollBars = ScrollBars.Vertical,
+            ScrollBars = RichTextBoxScrollBars.Vertical,
             BorderStyle = BorderStyle.None,
             Font = ModernTheme.Ui(12),
             ForeColor = ModernTheme.Ink,
             BackColor = Color.White,
+            DetectUrls = false, // don't turn web addresses into blue links
             Dock = DockStyle.Fill
         };
         editor.Text = page0.Content;
+        RichTextFormatting.ApplyMarks(editor, page0.Marks); // show the saved formatting
+        editor.ClearUndo(); // otherwise Ctrl+Z right after opening the page would "undo" the saved formatting
         editor.TextChanged += (_, _) =>
         {
             page0.Content = editor.Text;
             page0.UpdatedAt = DateTime.Now;
             MarkChanged();
         };
+        // Light up B / I / U / Highlight when the text under the cursor has that style
+        // (HCI: "visibility of system status", the user can see what is applied).
+        editor.SelectionChanged += (_, _) =>
+        {
+            if (RichTextFormatting.IsReading) return; // ReadMarks is just scanning, not the user
+            foreach (var (type, button) in formatButtons)
+                button.Style = RichTextFormatting.IsOn(editor, type) ? PillStyle.Filled : PillStyle.Soft;
+        };
+        editor.KeyDown += EditorKeyDown;
         pageEditor = editor;
+        editorPage = page0;
         var editorCard = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 22, Padding = new Padding(24, 20, 20, 16) };
         editorCard.Controls.Add(editor);
 
-        var tip = new Label { Text = "Tip: select text, then use Highlight or U. Press Draw to sketch (up to 3 saved drawings per page).", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9), AutoSize = true };
+        var tip = new Label { Text = "Tip: select text, then press B, I, U or Highlight (Ctrl+B / I / U / H). Highlights appear in the Study List. Press Draw to sketch.", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9), AutoSize = true };
         body.Controls.AddRange([title, tools, editorCard, tip]);
 
         // ---- saved drawings: small previews below the notepad. Click one to edit it.
@@ -1086,7 +1123,7 @@ internal sealed class ModernStudyNestForm : Form
         ShowPage(); // rebuild so the previews below the notepad are up to date
     }
 
-    private static void AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
+    private static PillButton AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
     {
         var button = new PillButton(text, icon, PillStyle.Soft)
         {
@@ -1096,6 +1133,57 @@ internal sealed class ModernStudyNestForm : Form
         };
         button.Click += (_, _) => action();
         panel.Controls.Add(button);
+        return button; // returned so the formatting buttons can light up (see BuildPageScreen)
+    }
+
+    /// <summary>B / I / U / Highlight (button or shortcut): switch the style for the selected text.</summary>
+    private void ApplyFormat(MarkType type)
+    {
+        if (pageEditor is null || pageEditor.IsDisposed || editorPage is null) return;
+        RichTextFormatting.Toggle(pageEditor, type);
+        pageEditor.Focus(); // clicking the button took the focus away; give it back so typing continues
+        editorPage.UpdatedAt = DateTime.Now;
+        SyncEditorMarks();
+        MarkChanged();      // formatting doesn't fire TextChanged, so ask for a save ourselves
+        if (type == MarkType.Highlight) RefreshSide(); // the "Study highlights" panel shows highlights right away
+    }
+
+    /// <summary>Keyboard shortcuts inside the page editor.</summary>
+    private void EditorKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (sender is not RichTextBox editor) return;
+
+        // Ctrl+B / I / U / H = formatting, like in Word and Google Docs.
+        MarkType? format = (e.Control, e.Shift, e.KeyCode) switch
+        {
+            (true, false, Keys.B) => MarkType.Bold,
+            (true, false, Keys.I) => MarkType.Italic,
+            (true, false, Keys.U) => MarkType.Underline,
+            (true, false, Keys.H) => MarkType.Highlight,
+            _ => null
+        };
+        if (format is { } type)
+        {
+            ApplyFormat(type);
+            e.Handled = e.SuppressKeyPress = true; // stop Windows' own meaning (Ctrl+I would type a Tab)
+            return;
+        }
+
+        // Paste as PLAIN text. Text copied from a website or Word brings its own fonts, sizes and colors,
+        // which would look messy and can't be saved as Marks anyway.
+        if ((e.Control && e.KeyCode == Keys.V) || (e.Shift && e.KeyCode == Keys.Insert))
+        {
+            if (Clipboard.ContainsText()) editor.SelectedText = Clipboard.GetText();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+
+        // The RichTextBox has hidden shortcuts for alignment (Ctrl+L/E/R/J), line spacing (Ctrl+1/2/5)
+        // and font size (Ctrl+Shift+< / >). StudyNest can't save those, so switch them off
+        // instead of letting a page look different after it is reopened.
+        if (e.Control && e.KeyCode is Keys.L or Keys.E or Keys.R or Keys.J or Keys.D1 or Keys.D2 or Keys.D5
+                or Keys.Oemcomma or Keys.OemPeriod)
+            e.Handled = e.SuppressKeyPress = true;
     }
 
     // ---------------------------------------------------------------- study list and trash
@@ -1127,23 +1215,34 @@ internal sealed class ModernStudyNestForm : Form
         // LOCK: also skip individual locked pages in an unlocked notebook.
         foreach (var page in service.GetHighlightedPages(selectedNotebook).Where(p => !locks.IsLocked(p)))
         {
-            var text = page.StudyText ?? "";
-            var textHeight = TextRenderer.MeasureText(text, font, new Size(width - 52, int.MaxValue), TextFormatFlags.WordBreak).Height;
-            var palette = count % ModernTheme.CardTop.Length;
-            var card = new RoundedPanel
+            // One card per highlighted passage, so the Study List shows only the important parts, not whole pages.
+            foreach (var text in page.GetHighlightedPassages())
             {
-                Fill = ModernTheme.CardTop[palette],
-                FillEnd = ModernTheme.CardBottom[palette],
-                Radius = 20,
-                Location = new Point(0, y),
-                Size = new Size(width, textHeight + 70),
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
-            };
-            card.Controls.Add(new Label { Text = text, Font = font, ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, Location = new Point(26, 18), Size = new Size(width - 52, textHeight + 6), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right });
-            card.Controls.Add(new Label { Text = "From: " + page.Title, Font = ModernTheme.Ui(9, FontStyle.Bold), ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, AutoSize = true, Location = new Point(26, textHeight + 38) });
-            body.Controls.Add(card);
-            y += card.Height + 14;
-            count++;
+                var textHeight = TextRenderer.MeasureText(text, font, new Size(width - 52, int.MaxValue), TextFormatFlags.WordBreak).Height;
+                var palette = count % ModernTheme.CardTop.Length;
+                var card = new RoundedPanel
+                {
+                    Fill = ModernTheme.CardTop[palette],
+                    FillEnd = ModernTheme.CardBottom[palette],
+                    Radius = 20,
+                    Location = new Point(0, y),
+                    Size = new Size(width, textHeight + 70),
+                    Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                    Cursor = Cursors.Hand
+                };
+                card.Controls.Add(new Label { Text = text, Font = font, ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, Location = new Point(26, 18), Size = new Size(width - 52, textHeight + 6), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right });
+                card.Controls.Add(new Label { Text = "From: " + page.Title + "  \u00B7  click to open", Font = ModernTheme.Ui(9, FontStyle.Bold), ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, AutoSize = true, Location = new Point(26, textHeight + 38) });
+
+                // Clicking the card (or its text) opens the page it came from.
+                var captured = page;
+                void OpenPage(object? s, EventArgs e) { selectedPage = captured; ShowPage(); }
+                card.Click += OpenPage;
+                foreach (Control child in card.Controls) { child.Click += OpenPage; child.Cursor = Cursors.Hand; }
+
+                body.Controls.Add(card);
+                y += card.Height + 14;
+                count++;
+            }
         }
         if (count == 0) AddEmptyState("No highlighted passages yet. Open a page and highlight key text.", 48);
     }
@@ -1361,6 +1460,11 @@ internal sealed class ModernStudyNestForm : Form
     /// </summary>
     private void SwapBody(Action build)
     {
+        // Leaving the current screen: keep the page's formatting, then forget the old editor.
+        SyncEditorMarks();
+        pageEditor = null;
+        editorPage = null;
+
         var old = body;
         var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
         fresh.Resize += (_, _) => layoutBody?.Invoke();

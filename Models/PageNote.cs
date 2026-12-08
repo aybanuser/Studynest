@@ -1,13 +1,18 @@
 namespace StudyNest.Models;
 
-/// <summary>One note page: a title, the typed text, and its drawings.</summary>
+/// <summary>One note page: a title, the typed text, its formatting (Marks) and its drawings.</summary>
 public sealed class PageNote(string title, string content) : ILockable
 {
     /// <summary>The most drawings one page can hold.</summary>
     public const int MaxDrawings = 3;
 
     public string Title { get; } = title;
+
+    /// <summary>The page text, as PLAIN text. Bold, italic, underline and highlights are stored in Marks.</summary>
     public string Content { get; set; } = content;
+
+    /// <summary>The formatting on this page (which characters are bold, highlighted, ...).</summary>
+    public List<Mark> Marks { get; } = [];
 
     /// <summary>When the page was moved to Trash. null = not in Trash.</summary>
     public DateTime? DeletedAt { get; set; }
@@ -29,8 +34,43 @@ public sealed class PageNote(string title, string content) : ILockable
 
     public string Preview => Content.Length > 38 ? Content[..38] + "..." : Content;
 
-    // Temporary: highlights are still "==text==" symbols inside the text.
-    // These two go away when we replace them with real Mark objects.
-    public bool HasHighlights => Content.Contains("==");
-    public string StudyText => Content.Replace("==", "");
+    /// <summary>Does this page have at least one highlighted passage? (Used by the Study List.)</summary>
+    public bool HasHighlights => GetHighlightedPassages().Count > 0;
+
+    /// <summary>
+    /// The highlighted pieces of text, in the order they appear on the page.
+    /// Highlights that touch or overlap are joined into one passage.
+    /// </summary>
+    public List<string> GetHighlightedPassages()
+    {
+        var passages = new List<string>();
+        var start = -1;
+        var end = -1;
+        foreach (var mark in Marks.Where(m => m.Type == MarkType.Highlight).OrderBy(m => m.Start))
+        {
+            if (start >= 0 && mark.Start <= end)
+            {
+                end = Math.Max(end, mark.End); // touches the current passage: make it longer
+                continue;
+            }
+            AddPassage(start, end);
+            start = mark.Start;
+            end = mark.End;
+        }
+        AddPassage(start, end);
+        return passages;
+
+        // Cuts the passage out of the text (never past the end of the text, in case the text just got shorter).
+        void AddPassage(int from, int to)
+        {
+            from = Math.Max(0, from);
+            to = Math.Min(to, Content.Length);
+            if (to <= from) return;
+            var text = Content[from..to].Trim();
+            if (text.Length > 0) passages.Add(text);
+        }
+    }
+
+    /// <summary>All highlighted passages in one line, e.g. for the small preview in the right panel.</summary>
+    public string HighlightedText => string.Join("  \u00B7  ", GetHighlightedPassages());
 }
