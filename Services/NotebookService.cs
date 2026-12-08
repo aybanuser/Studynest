@@ -9,14 +9,37 @@ namespace StudyNest.Services;
 /// </summary>
 public sealed class NotebookService
 {
-    // Sample data (will be replaced by the database later).
-    public List<Notebook> Notebooks { get; } =
-    [
-        new("Computer Science", "CS", new("Binary Search Trees", "Review traversal, balancing, and common operations.")),
-        new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
-        new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
-    ];
+    private readonly NotebookRepository repository = new();
 
+    /// <summary>All notebooks (including the ones in Trash), loaded from the database.</summary>
+    public List<Notebook> Notebooks { get; }
+
+    /// <summary>
+    /// Raised whenever this service changes the notes (new notebook, new page, trash, restore, delete).
+    /// The window listens to it and schedules a save. This way the service doesn't need to know about the window.
+    /// </summary>
+    public event Action? Changed;
+
+    public NotebookService()
+    {
+        Database.CreateTables(); // safe to call every time: it only creates what is missing
+        Notebooks = repository.LoadAll();
+
+        // Very first start: the database is empty, so add the sample notebooks and save them.
+        if (Notebooks.Count == 0)
+        {
+            Notebooks.AddRange(CreateSampleNotebooks());
+            Save();
+        }
+    }
+
+    /// <summary>Writes all notebooks to the database.</summary>
+    public void Save() => repository.SaveAll(Notebooks);
+
+    /// <summary>The first two letters of a name, in capitals ("Physics" becomes "PH").</summary>
+    public static string MakeInitials(string name) => name[..Math.Min(2, name.Length)].ToUpperInvariant();
+
+    /// <summary>Notebooks that are NOT in Trash.</summary>
     public IEnumerable<Notebook> GetActiveNotebooks() => Notebooks.Where(n => !n.Deleted);
 
     public Notebook AddNotebook(string name)
@@ -41,27 +64,59 @@ public sealed class NotebookService
         return notebook.Pages.FirstOrDefault(p => !p.Deleted) ?? AddPage(notebook);
     }
 
-    public void MoveToTrash(PageNote page) => page.Deleted = true;
+    // ---------------------------------------------------------------- Trash
+    // Every method here calls Changed, so the window auto-saves the change.
 
-    public void MoveToTrash(Notebook notebook) => notebook.Deleted = true;
-
-    public void Restore(PageNote page) => page.Deleted = false;
-
-    public void Restore(Notebook notebook) => notebook.Deleted = false;
-
-    public void PermanentlyDelete(PageNote page)
+    public void MoveToTrash(PageNote page)
     {
-        var notebook = Notebooks.First(n => n.Pages.Contains(page));
-        notebook.Pages.Remove(page);
+        page.Deleted = true;
+        Changed?.Invoke();
     }
 
-    public void PermanentlyDelete(Notebook notebook) => Notebooks.Remove(notebook);
+    public void MoveToTrash(Notebook notebook)
+    {
+        notebook.Deleted = true;
+        Changed?.Invoke();
+    }
 
+    public void Restore(PageNote page)
+    {
+        page.Deleted = false;
+        Changed?.Invoke();
+    }
+
+    public void Restore(Notebook notebook)
+    {
+        notebook.Deleted = false;
+        Changed?.Invoke();
+    }
+
+    /// <summary>Removes a page for good. The next save removes it from the database too.</summary>
+    public void PermanentlyDelete(PageNote page)
+    {
+        var notebook = Notebooks.FirstOrDefault(n => n.Pages.Contains(page));
+        if (notebook is null) return; // already gone (e.g. its notebook was deleted first)
+        notebook.Pages.Remove(page);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Removes a notebook and all its pages for good.</summary>
+    public void PermanentlyDelete(Notebook notebook)
+    {
+        Notebooks.Remove(notebook);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Notebooks that are in Trash.</summary>
     public IEnumerable<Notebook> GetTrashNotebooks() => Notebooks.Where(n => n.Deleted);
 
+    /// <summary>
+    /// Pages in Trash. Pages of a trashed notebook are left out:
+    /// they show up when you open that notebook from the Notebooks trash tab.
+    /// </summary>
     public IEnumerable<PageNote> GetTrash()
     {
-        return Notebooks.Where(n => !n.Deleted).SelectMany(n => n.Pages).Where(p => p.Deleted);
+        return GetActiveNotebooks().SelectMany(n => n.Pages).Where(p => p.Deleted);
     }
 
     public IEnumerable<PageNote> GetHighlightedPages(Notebook notebook)
@@ -94,9 +149,4 @@ public sealed class NotebookService
         new("Data Structures", "DS", new("Stacks & Queues", "LIFO and FIFO structures with practical examples.")),
         new("Software Design", "SD", new("OOP Principles", "Encapsulation, abstraction, inheritance, and polymorphism."))
     ];
-
-    internal static string MakeInitials(string name)
-    {
-        throw new NotImplementedException();
-    }
 }

@@ -96,7 +96,7 @@ public sealed class NotebookRepository
     private static List<Notebook> LoadNotebooks(SqliteConnection connection, Dictionary<long, List<PageNote>> pagesByNotebook)
     {
         var result = new List<Notebook>();
-        using var reader = Query(connection, "SELECT Id, Name, LockSalt, LockHash FROM Notebooks ORDER BY Id;");
+        using var reader = Query(connection, "SELECT Id, Name, LockSalt, LockHash, IsDeleted FROM Notebooks ORDER BY Id;");
         while (reader.Read())
         {
             var id = reader.GetInt64(0);
@@ -111,6 +111,7 @@ public sealed class NotebookRepository
                 notebook.Pages.Add(pages[i]);
 
             ReadLock(reader, 2, notebook.Lock);
+            notebook.Deleted = reader.GetInt64(4) == 1; // 1 = this notebook is in Trash
             result.Add(notebook);
         }
         return result;
@@ -143,8 +144,9 @@ public sealed class NotebookRepository
         foreach (var notebook in notebooks)
         {
             notebook.Id = Insert(connection, transaction,
-                "INSERT INTO Notebooks (Id, Name, LockSalt, LockHash) VALUES ($id, $name, $salt, $hash) RETURNING Id;",
+                "INSERT INTO Notebooks (Id, Name, IsDeleted, LockSalt, LockHash) VALUES ($id, $name, $deleted, $salt, $hash) RETURNING Id;",
                 ("$id", IdOrNull(notebook.Id)), ("$name", notebook.Name),
+                ("$deleted", notebook.Deleted ? 1 : 0),
                 ("$salt", notebook.Lock.Salt), ("$hash", notebook.Lock.Hash));
 
             foreach (var page in notebook.Pages)

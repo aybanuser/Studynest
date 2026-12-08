@@ -73,7 +73,8 @@ internal sealed class ModernStudyNestForm : Form
 
     public ModernStudyNestForm()
     {
-        selectedNotebook = service.Notebooks[0];
+        // Open the first notebook that isn't in Trash (fall back to any notebook if all are trashed).
+        selectedNotebook = service.GetActiveNotebooks().FirstOrDefault() ?? service.Notebooks[0];
         selectedPage = service.GetFirstActivePage(selectedNotebook); // skip pages that are in Trash
         Text = "StudyNest";
         Font = ModernTheme.Ui(10);

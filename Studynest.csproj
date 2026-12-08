@@ -8,6 +8,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <RollForward>Major</RollForward>
+    <!-- Only copy the Windows 64-bit SQLite engine into bin/ (keeps the build ~50 MB smaller). -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
 
   <ItemGroup>

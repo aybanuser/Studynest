@@ -60,10 +60,15 @@ public static class Database
                 Id        INTEGER PRIMARY KEY AUTOINCREMENT,
                 Name      TEXT    NOT NULL,
                 SortOrder INTEGER NOT NULL DEFAULT 0,
+                IsDeleted INTEGER NOT NULL DEFAULT 0,
                 LockSalt  BLOB,
                 LockHash  BLOB
             );
             """);
+
+        // Database files made before notebook Trash existed don't have the IsDeleted column.
+        // "CREATE TABLE IF NOT EXISTS" never changes an existing table, so add the column here.
+        AddColumnIfMissing(connection, "Notebooks", "IsDeleted", "INTEGER NOT NULL DEFAULT 0");
 
         // A page inside a notebook. IsDeleted = 1 means the page is in Trash.
         // ON DELETE CASCADE: if a notebook is deleted, its pages are deleted with it.
@@ -128,6 +133,26 @@ public static class Database
                 Text TEXT NOT NULL
             );
             """);
+    }
+
+    /// <summary>
+    /// Adds a column to an existing table, but only if the table doesn't have it yet.
+    /// This lets old save files keep working after we add new features.
+    /// </summary>
+    private static void AddColumnIfMissing(SqliteConnection connection, string table, string column, string definition)
+    {
+        // PRAGMA table_info lists a table's columns. Column 1 of each row is the column name.
+        using (var check = connection.CreateCommand())
+        {
+            check.CommandText = $"PRAGMA table_info({table});";
+            using var reader = check.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return; // already there, nothing to do
+            }
+        }
+        Execute(connection, $"ALTER TABLE {table} ADD COLUMN {column} {definition};");
     }
 
     /// <summary>Runs one SQL command that doesn't return rows (CREATE, INSERT, UPDATE, DELETE).</summary>
