@@ -70,7 +70,8 @@ internal sealed class ModernStudyNestForm : Form
     private Label titleLabel = null!;
     private Label toastLabel = null!;
     private Label toastUndo = null!;   // the "Undo" link on the toast (only shown after moving something to Trash)
-    private Action? pendingUndo;       // what clicking "Undo" does; null when there is nothing to undo
+    private Action? pendingUndo;       // what clicking "Undo" (or Ctrl+Z) does; null when there is nothing to undo
+    private const int UndoSeconds = 8; // how long Undo stays available after moving something to Trash
     private RoundedInput search = null!;
     private MiniCalendar calendar = null!;
     private RoundedPanel reminderHost = null!;
@@ -182,6 +183,17 @@ internal sealed class ModernStudyNestForm : Form
         {
             SaveCurrentPage();
             e.Handled = true;
+        }
+
+        // Ctrl+Z right after "Move to Trash" brings the page/notebook back (same as clicking Undo on the toast).
+        // Only while the toast is showing; after that, Ctrl+Z goes back to undoing typing in the editor.
+        // KeyPreview = true, so the form sees this key BEFORE the editor does.
+        if (e.Control && !e.Shift && e.KeyCode == Keys.Z && pendingUndo is not null)
+        {
+            var undo = pendingUndo;
+            HideToast(); // clears pendingUndo, so it can't run twice
+            undo();
+            e.Handled = e.SuppressKeyPress = true; // don't let the editor ALSO undo typing
         }
     }
 
@@ -609,7 +621,7 @@ internal sealed class ModernStudyNestForm : Form
         // the user isn't interrupted, and a mistake can still be fixed (HCI: user control and freedom).
         toastUndo = new Label
         {
-            Text = "Undo",
+            Text = "Undo (Ctrl+Z)", // shows the shortcut, so users learn it exists
             TextAlign = ContentAlignment.MiddleCenter,
             ForeColor = Color.FromArgb(196, 181, 253), // light lavender, so it reads as a link on the dark toast
             BackColor = Color.Transparent,
@@ -651,7 +663,7 @@ internal sealed class ModernStudyNestForm : Form
 
     /// <summary>
     /// Shows a short message at the bottom of the workspace.
-    /// With an undo action it also shows an "Undo" link and stays a bit longer (5 seconds) so there is time to click it.
+    /// With an undo action it also shows an "Undo" link and stays longer (UndoSeconds) so there is time to click it or press Ctrl+Z.
     /// </summary>
     private void ShowToast(string text, Action? undo = null)
     {
@@ -676,7 +688,7 @@ internal sealed class ModernStudyNestForm : Form
         toast.Visible = true;
         toast.BringToFront();
         toastTimer.Stop();
-        toastTimer.Interval = undo is null ? 1800 : 5000;
+        toastTimer.Interval = undo is null ? 1800 : UndoSeconds * 1000;
         toastTimer.Start();
     }
 
