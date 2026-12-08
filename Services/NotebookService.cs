@@ -11,6 +11,12 @@ public sealed class NotebookService
 {
     private readonly NotebookRepository repository = new();
 
+    /// <summary>
+    /// How long items stay in Trash before they are erased for good (like Google Drive and Windows' Recycle Bin).
+    /// Until then the user can restore them. Set it to 0 to keep Trash forever.
+    /// </summary>
+    public const int TrashDays = 30;
+
     /// <summary>All notebooks (including the ones in Trash), loaded from the database.</summary>
     public List<Notebook> Notebooks { get; }
 
@@ -24,13 +30,38 @@ public sealed class NotebookService
     {
         Database.CreateTables(); // safe to call every time: it only creates what is missing
         Notebooks = repository.LoadAll();
+        var changed = PurgeOldTrash(); // erase what has been in Trash longer than TrashDays
 
-        // Very first start: the database is empty, so add the sample notebooks and save them.
+        // Very first start (or everything was erased): add the sample notebooks.
         if (Notebooks.Count == 0)
         {
             Notebooks.AddRange(CreateSampleNotebooks());
-            Save();
+            changed = true;
         }
+        if (changed) Save();
+    }
+
+    /// <summary>
+    /// Erases notebooks and pages that went to Trash more than TrashDays ago.
+    /// Runs once when the app starts. Returns true if anything was erased.
+    /// </summary>
+    private bool PurgeOldTrash()
+    {
+        if (TrashDays <= 0) return false; // 0 = keep Trash forever
+        var cutoff = DateTime.Now.AddDays(-TrashDays);
+        // "DeletedAt < cutoff" is false when DeletedAt is null, so items that are not in Trash are never touched.
+        var removed = Notebooks.RemoveAll(n => n.DeletedAt < cutoff);
+        foreach (var notebook in Notebooks)
+            removed += notebook.Pages.RemoveAll(p => p.DeletedAt < cutoff);
+        return removed > 0;
+    }
+
+    /// <summary>Text like "27 days left" for the Trash screen.</summary>
+    public static string TrashTimeLeft(DateTime? deletedAt)
+    {
+        if (TrashDays <= 0 || deletedAt is null) return "";
+        var daysLeft = TrashDays - (int)(DateTime.Now - deletedAt.Value).TotalDays;
+        return daysLeft <= 1 ? "erased tomorrow" : $"{daysLeft} days left";
     }
 
     /// <summary>Writes all notebooks to the database.</summary>
@@ -69,25 +100,25 @@ public sealed class NotebookService
 
     public void MoveToTrash(PageNote page)
     {
-        page.Deleted = true;
+        page.DeletedAt = DateTime.Now; // only marks it; nothing is erased
         Changed?.Invoke();
     }
 
     public void MoveToTrash(Notebook notebook)
     {
-        notebook.Deleted = true;
+        notebook.DeletedAt = DateTime.Now;
         Changed?.Invoke();
     }
 
     public void Restore(PageNote page)
     {
-        page.Deleted = false;
+        page.DeletedAt = null;
         Changed?.Invoke();
     }
 
     public void Restore(Notebook notebook)
     {
-        notebook.Deleted = false;
+        notebook.DeletedAt = null;
         Changed?.Invoke();
     }
 

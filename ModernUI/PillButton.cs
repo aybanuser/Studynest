@@ -14,7 +14,9 @@ internal enum PillStyle
     /// <summary>Translucent white. For buttons on the purple sidebar.</summary>
     Glass,
     /// <summary>No background until hovered.</summary>
-    Ghost
+    Ghost,
+    /// <summary>Solid red, white text. Only for actions that destroy data and can't be undone.</summary>
+    Danger
 }
 
 /// <summary>A rounded, pill-shaped button with an optional icon. Works like a normal Button (Click event).</summary>
@@ -77,6 +79,8 @@ internal sealed class PillButton : Control
         PillStyle.Filled => (pressed ? ModernTheme.PrimaryDeep : hover ? ModernTheme.PrimaryHover : ModernTheme.Primary, Color.Empty, Color.White),
         PillStyle.Soft => (hover ? ModernTheme.LavenderDeep : ModernTheme.Lavender, Color.Empty, ModernTheme.Primary),
         PillStyle.Outline => (hover ? ModernTheme.Lavender : Color.White, ModernTheme.Line, ModernTheme.Ink),
+        // Red that darkens on hover and darkens more while pressed (same idea as Filled).
+        PillStyle.Danger => (pressed ? Color.FromArgb(156, 44, 72) : hover ? Color.FromArgb(178, 56, 86) : ModernTheme.Danger, Color.Empty, Color.White),
         PillStyle.Glass => (Color.FromArgb(hover ? 70 : 40, 255, 255, 255), Color.Empty, Color.White),
         _ => (hover ? ModernTheme.Lavender : Color.Transparent, Color.Empty, ModernTheme.Ink)
     };

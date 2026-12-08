@@ -8,7 +8,12 @@ public sealed class PageNote(string title, string content) : ILockable
 
     public string Title { get; } = title;
     public string Content { get; set; } = content;
-    public bool Deleted { get; set; }
+
+    /// <summary>When the page was moved to Trash. null = not in Trash.</summary>
+    public DateTime? DeletedAt { get; set; }
+
+    /// <summary>True while the page is in Trash. It is only HIDDEN, not erased, so it can be restored.</summary>
+    public bool Deleted => DeletedAt is not null;
 
     /// <summary>The page's row number in the database. 0 means "not saved yet".</summary>
     public long Id { get; set; }

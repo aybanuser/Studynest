@@ -60,11 +60,19 @@ internal class RoundedPanel : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        PaintSurface(e.Graphics);
+    }
+
+    /// <summary>
+    /// Draws the shadow, rounded fill and border onto any Graphics.
+    /// OnPaint uses it, and the main window uses it to make a picture of the shell for the sidebar slide.
+    /// </summary>
+    internal void PaintSurface(Graphics g)
+    {
         var inset = ShadowSize;
         var rect = new RectangleF(inset, inset, Width - inset * 2 - 1, Height - inset * 2 - 1);
         if (rect.Width < 2 || rect.Height < 2) return;
 
-        var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         if (inset > 0) DrawCachedShadow(g, rect);
 

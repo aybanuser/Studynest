@@ -61,6 +61,7 @@ public static class Database
                 Name      TEXT    NOT NULL,
                 SortOrder INTEGER NOT NULL DEFAULT 0,
                 IsDeleted INTEGER NOT NULL DEFAULT 0,
+                DeletedAt TEXT,
                 LockSalt  BLOB,
                 LockHash  BLOB
             );
@@ -79,12 +80,18 @@ public static class Database
                 Title      TEXT    NOT NULL,
                 Content    TEXT    NOT NULL DEFAULT '',
                 IsDeleted  INTEGER NOT NULL DEFAULT 0,
+                DeletedAt  TEXT,
                 SortOrder  INTEGER NOT NULL DEFAULT 0,
                 UpdatedAt  TEXT    NOT NULL,
                 LockSalt   BLOB,
                 LockHash   BLOB
             );
             """);
+
+        // DeletedAt = when an item went to Trash (used for "erased after 30 days").
+        // Older database files don't have it yet, so add it to both tables if missing.
+        AddColumnIfMissing(connection, "Notebooks", "DeletedAt", "TEXT");
+        AddColumnIfMissing(connection, "Pages", "DeletedAt", "TEXT");
 
         // A highlight or underline on a page's text: which characters it covers.
         // MarkType is 'highlight' or 'underline'. Start = position of the first character.

@@ -76,13 +76,13 @@ public sealed class NotebookRepository
     {
         var result = new Dictionary<long, List<PageNote>>();
         using var reader = Query(connection,
-            "SELECT Id, NotebookId, Title, Content, IsDeleted, UpdatedAt, LockSalt, LockHash FROM Pages ORDER BY Id;");
+            "SELECT Id, NotebookId, Title, Content, IsDeleted, UpdatedAt, LockSalt, LockHash, DeletedAt FROM Pages ORDER BY Id;");
         while (reader.Read())
         {
             var page = new PageNote(reader.GetString(2), reader.GetString(3))
             {
                 Id = reader.GetInt64(0),
-                Deleted = reader.GetInt64(4) == 1, // SQLite has no true/false type, so we store 1 or 0
+                DeletedAt = ReadDeletedAt(reader, 4, 8),
                 UpdatedAt = DateTime.Parse(reader.GetString(5), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
             };
             ReadLock(reader, 6, page.Lock);
@@ -96,7 +96,7 @@ public sealed class NotebookRepository
     private static List<Notebook> LoadNotebooks(SqliteConnection connection, Dictionary<long, List<PageNote>> pagesByNotebook)
     {
         var result = new List<Notebook>();
-        using var reader = Query(connection, "SELECT Id, Name, LockSalt, LockHash, IsDeleted FROM Notebooks ORDER BY Id;");
+        using var reader = Query(connection, "SELECT Id, Name, LockSalt, LockHash, IsDeleted, DeletedAt FROM Notebooks ORDER BY Id;");
         while (reader.Read())
         {
             var id = reader.GetInt64(0);
@@ -111,7 +111,7 @@ public sealed class NotebookRepository
                 notebook.Pages.Add(pages[i]);
 
             ReadLock(reader, 2, notebook.Lock);
-            notebook.Deleted = reader.GetInt64(4) == 1; // 1 = this notebook is in Trash
+            notebook.DeletedAt = ReadDeletedAt(reader, 4, 5);
             result.Add(notebook);
         }
         return result;
@@ -144,9 +144,10 @@ public sealed class NotebookRepository
         foreach (var notebook in notebooks)
         {
             notebook.Id = Insert(connection, transaction,
-                "INSERT INTO Notebooks (Id, Name, IsDeleted, LockSalt, LockHash) VALUES ($id, $name, $deleted, $salt, $hash) RETURNING Id;",
+                "INSERT INTO Notebooks (Id, Name, IsDeleted, DeletedAt, LockSalt, LockHash) VALUES ($id, $name, $deleted, $deletedAt, $salt, $hash) RETURNING Id;",
                 ("$id", IdOrNull(notebook.Id)), ("$name", notebook.Name),
                 ("$deleted", notebook.Deleted ? 1 : 0),
+                ("$deletedAt", FormatDate(notebook.DeletedAt)),
                 ("$salt", notebook.Lock.Salt), ("$hash", notebook.Lock.Hash));
 
             foreach (var page in notebook.Pages)
@@ -160,12 +161,13 @@ public sealed class NotebookRepository
     {
         page.Id = Insert(connection, transaction,
             """
-            INSERT INTO Pages (Id, NotebookId, Title, Content, IsDeleted, UpdatedAt, LockSalt, LockHash)
-            VALUES ($id, $notebookId, $title, $content, $deleted, $updated, $salt, $hash) RETURNING Id;
+            INSERT INTO Pages (Id, NotebookId, Title, Content, IsDeleted, DeletedAt, UpdatedAt, LockSalt, LockHash)
+            VALUES ($id, $notebookId, $title, $content, $deleted, $deletedAt, $updated, $salt, $hash) RETURNING Id;
             """,
             ("$id", IdOrNull(page.Id)), ("$notebookId", notebookId),
             ("$title", page.Title), ("$content", page.Content),
             ("$deleted", page.Deleted ? 1 : 0),
+            ("$deletedAt", FormatDate(page.DeletedAt)),
             ("$updated", page.UpdatedAt.ToString("o", CultureInfo.InvariantCulture)), // "o" = a standard date format that reads back exactly
             ("$salt", page.Lock.Salt), ("$hash", page.Lock.Hash));
 
@@ -227,6 +229,20 @@ public sealed class NotebookRepository
 
     /// <summary>Id 0 means "new", so we send NULL and SQLite picks the next free number.</summary>
     private static object? IdOrNull(long id) => id == 0 ? null : id;
+
+    /// <summary>
+    /// Reads when an item went to Trash. Items trashed before the DeletedAt column existed only have
+    /// IsDeleted = 1; they count as trashed "now", so they still get the full 30 days.
+    /// </summary>
+    private static DateTime? ReadDeletedAt(SqliteDataReader reader, int isDeletedColumn, int deletedAtColumn)
+    {
+        if (!reader.IsDBNull(deletedAtColumn))
+            return DateTime.Parse(reader.GetString(deletedAtColumn), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
+        return reader.GetInt64(isDeletedColumn) == 1 ? DateTime.Now : null;
+    }
+
+    /// <summary>A date as text that reads back exactly ("o" format), or NULL when there is no date.</summary>
+    private static string? FormatDate(DateTime? date) => date?.ToString("o", CultureInfo.InvariantCulture);
 
     /// <summary>Reads the two password columns (salt, hash) into a LockInfo.</summary>
     private static void ReadLock(SqliteDataReader reader, int saltColumn, LockInfo lockInfo)

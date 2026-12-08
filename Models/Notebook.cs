@@ -16,7 +16,13 @@ public sealed class Notebook : ILockable
      /// <summary>The notebook's row number in the database. 0 means "not saved yet".</summary>
     public long Id { get; set; }
     public List<PageNote> Pages { get; } = [];
-    public bool Deleted { get; set; }
+
+    /// <summary>When the notebook was moved to Trash. null = not in Trash.</summary>
+    public DateTime? DeletedAt { get; set; }
+
+    /// <summary>True while the notebook is in Trash. It is only HIDDEN, not erased, so it can be restored.</summary>
+    public bool Deleted => DeletedAt is not null;
+
     /// <summary>Password data for this notebook. Locking a notebook hides all of its pages.</summary>
     public LockInfo Lock { get; } = new();
 }

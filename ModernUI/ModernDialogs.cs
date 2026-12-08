@@ -110,6 +110,63 @@ internal static class ModernDialogs
         dialog.ShowDialog(owner);
     }
 
+    /// <summary>
+    /// "Delete forever?" confirmation, styled like the rest of the app. Returns true only if the user clicks the red button.
+    /// HCI choices:
+    ///   - the buttons say what they DO ("Delete forever" / "Cancel"), so nobody clicks "Yes" without reading,
+    ///   - the dangerous button is red, the safe one is a plain outline,
+    ///   - Cancel has the keyboard focus, so pressing Enter or Esc by reflex keeps the data.
+    /// </summary>
+    public static bool ConfirmDelete(IWin32Window owner, string title, string itemName, string details)
+    {
+        using var dialog = Create(title, 228);
+
+        // Header: the question, then what will be lost (with the item's name, so the user knows exactly what).
+        dialog.Controls.Add(new Label { Text = title, Font = ModernTheme.Ui(16, FontStyle.Bold), ForeColor = ModernTheme.Ink, Location = new Point(Pad, 20), AutoSize = true });
+        // Very long names are shortened by hand, so the sentence stays short.
+        var shownName = itemName.Length > 40 ? itemName[..40] + "\u2026" : itemName; // \u2026 = "…"
+        var message = new Label
+        {
+            Text = $"\u201C{shownName}\u201D {details}", // \u201C and \u201D are curly quotes: “name”
+            Font = ModernTheme.Ui(10),
+            ForeColor = ModernTheme.Ink,
+            Location = new Point(Pad + 2, 64),
+            // AutoSize + MaximumSize = wrap at ContentWidth and grow as tall as the text needs.
+            // (A fixed height cuts off the last line when Windows display scaling makes text bigger,
+            // and AutoEllipsis would stop the text from wrapping at all.)
+            AutoSize = true,
+            MaximumSize = new Size(ContentWidth, 0)
+        };
+        var warning = new Label
+        {
+            Text = "This can't be undone.",
+            Font = ModernTheme.Ui(9.5f, FontStyle.Bold),
+            ForeColor = ModernTheme.Danger,
+            AutoSize = true
+        };
+        warning.Location = new Point(Pad + 2, message.Bottom + 10); // always just below the message, however tall it is
+        dialog.Controls.Add(message);
+        dialog.Controls.Add(warning);
+        // Make the window taller if the text needs more room than planned (e.g. 150% display scaling).
+        var neededHeight = warning.Bottom + 24 + 38 + 20; // gap + buttons + bottom margin
+        if (dialog.ClientSize.Height < neededHeight) dialog.ClientSize = new Size(dialog.ClientSize.Width, neededHeight);
+
+        var delete = new PillButton("Delete forever", Glyph.Trash, PillStyle.Danger);
+        var cancel = new PillButton("Cancel", "", PillStyle.Outline);
+        PlaceButtons(dialog, delete, cancel);
+        delete.AutoFit = true;              // size the button to its text + icon...
+        delete.Width += 12;                 // ...plus a little room, since the drawn text is slightly wider than measured
+        delete.Left = dialog.ClientSize.Width - Pad - delete.Width;
+        cancel.Left = delete.Left - 10 - cancel.Width;
+
+        delete.Click += (_, _) => dialog.DialogResult = DialogResult.OK;
+        cancel.Click += (_, _) => dialog.DialogResult = DialogResult.Cancel;
+        WireKeys(dialog, cancel);           // Enter = Cancel (the safe choice), Esc = Cancel
+        dialog.Shown += (_, _) => cancel.Focus();
+
+        return dialog.ShowDialog(owner) == DialogResult.OK;
+    }
+
     /// <summary>Asks for a NEW password, typed twice, and validates it before closing.</summary>
     public static string? AskNewPassword(IWin32Window owner, string title)
     {

@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using StudyNest.Models;
 using StudyNest.Services;
@@ -37,8 +38,14 @@ internal sealed class ModernStudyNestForm : Form
     private TrashKind currentTrashKind = TrashKind.Pages;
     private int sidebarShown = SidebarWidth;   // how much of the sidebar is visible right now (0 .. SidebarWidth)
     private bool sideShown = true;              // is the right panel visible (it hides itself on narrow windows)?
-    private bool sliding;                       // true while the sidebar slides: the page contents are NOT re-laid out until it ends
-    private int slideBodyWidth;                 // the page width the slide will end at (the page is laid out at this width once)
+    // SIDEBAR SLIDE: while sliding, the real controls are hidden and we animate PICTURES of them instead (see ToggleSidebar).
+    private SlideOverlay? slideOverlay;         // one control that paints every frame of the slide
+    private Bitmap? slideBase;                  // the window background + purple shell (never moves)
+    private Bitmap? slideSidebar;               // picture of the sidebar
+    private Bitmap? slideWorkspace;             // picture of the white workspace, already laid out at its final width
+    private Bitmap? slideSide;                  // picture of the right panel (null when it is hidden)
+    private Rectangle slideSideBounds;          // where the right panel sits
+    private Control? focusBeforeSlide;          // e.g. the note editor, so typing focus comes back after the slide
     private string lastSideSignature = "";      // lets RefreshSide skip rebuilding when nothing changed
     private bool sidebarOpen = true;
     private int animFrom, animTo;      // sidebar width at the start / end of the slide
@@ -62,6 +69,8 @@ internal sealed class ModernStudyNestForm : Form
     private PillButton addNotebookButton = null!;
     private Label titleLabel = null!;
     private Label toastLabel = null!;
+    private Label toastUndo = null!;   // the "Undo" link on the toast (only shown after moving something to Trash)
+    private Action? pendingUndo;       // what clicking "Undo" does; null when there is nothing to undo
     private RoundedInput search = null!;
     private MiniCalendar calendar = null!;
     private RoundedPanel reminderHost = null!;
@@ -121,9 +130,16 @@ internal sealed class ModernStudyNestForm : Form
     /// <summary>Paints the soft lavender-to-pink gradient behind the purple shell.</summary>
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        var rect = ClientRectangle;
+        // During the sidebar slide the overlay covers the whole window, so painting this
+        // gradient underneath it on every frame would only waste time.
+        if (slideOverlay is { Visible: true }) return;
+        PaintWindowBackground(e.Graphics, ClientRectangle);
+    }
+
+    /// <summary>Draws the gradient and the two little rings. Also used to make the slide's background picture.</summary>
+    private static void PaintWindowBackground(Graphics g, Rectangle rect)
+    {
         if (rect.Width < 2 || rect.Height < 2) return;
-        var g = e.Graphics;
         using (var brush = new LinearGradientBrush(rect, Color.White, Color.White, 55f))
         {
             brush.InterpolationColors = new ColorBlend
@@ -219,7 +235,7 @@ internal sealed class ModernStudyNestForm : Form
         sidebarTimer = new System.Windows.Forms.Timer { Interval = 15 };
         sidebarTimer.Tick += (_, _) => AnimateSidebar();
         toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
-        toastTimer.Tick += (_, _) => { toastTimer.Stop(); toast.Visible = false; };
+        toastTimer.Tick += (_, _) => HideToast();
 
         BuildSidebar();
         BuildWorkspace();
@@ -231,7 +247,7 @@ internal sealed class ModernStudyNestForm : Form
         sidebar.Resize += (_, _) => LayoutSidebar();
         workspace.Resize += (_, _) => LayoutWorkspace();
         side.Resize += (_, _) => LayoutSide();
-        body.Resize += (_, _) => { if (!sliding) layoutBody?.Invoke(); };
+        body.Resize += (_, _) => layoutBody?.Invoke();
         LayoutShell();
     }
 
@@ -274,49 +290,168 @@ internal sealed class ModernStudyNestForm : Form
         sidebar.SetBounds(sidebarShown - SidebarWidth, 0, SidebarWidth, inner.Height);
     }
 
+    /// <summary>
+    /// SMOOTH SLIDE. Moving and re-drawing ~100 real controls (cards, editor, buttons) on every frame is
+    /// too slow for Windows Forms, which is why the slide looked like a 12 fps cartoon.
+    /// So instead:
+    ///   1. put the real controls straight into their FINAL position (the user can't see this happen),
+    ///   2. take a picture (bitmap) of the sidebar, the workspace and the right panel,
+    ///   3. hide the real controls and slide the pictures, which is just a few fast image copies per frame,
+    ///   4. at the end, show the real controls again. They are already in the right place.
+    /// </summary>
     private void ToggleSidebar()
     {
+        if (sidebarTimer.Enabled) return; // a slide is already running (it only lasts AnimMs), ignore extra clicks
+
+        var openedBefore = sidebarShown > 0;
         sidebarOpen = !sidebarOpen;
         animFrom = sidebarShown;
         animTo = sidebarOpen ? SidebarWidth : 0;
+
+        // Picture of the sidebar while it is on screen. When CLOSING that is now (before it gets hidden);
+        // when OPENING it is after the layout below (once it has been made visible).
+        if (openedBefore) slideSidebar = Snapshot(sidebar, ModernTheme.ShellPurple);
+
+        // 1. Real controls jump to the end position. This also lays the page out once, at its final width.
+        sidebarShown = animTo;
+        LayoutShell();
+
+        // 2. Pictures. A solid purple background is used for the snapshot so the rounded corners
+        //    (normally transparent) come out the right color.
+        if (!openedBefore) slideSidebar = Snapshot(sidebar, ModernTheme.ShellPurple);
+        slideWorkspace = Snapshot(workspace, ModernTheme.ShellPurple);
+        slideSide = side.Visible ? Snapshot(side, null) : null;
+        slideSideBounds = side.Bounds;
+        slideBase = new Bitmap(Math.Max(1, ClientSize.Width), Math.Max(1, ClientSize.Height), PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(slideBase))
+        {
+            PaintWindowBackground(g, ClientRectangle);
+            shell.PaintSurface(g); // the purple rounded shell with its shadow (shell sits at 0,0, so no offset needed)
+        }
+
+        // 3. Swap the real controls for the overlay.
+        if (slideOverlay is null)
+        {
+            slideOverlay = new SlideOverlay { Visible = false };
+            slideOverlay.PaintFrame = PaintSlideFrame;
+            Controls.Add(slideOverlay);
+        }
+        focusBeforeSlide = ActiveControl;
+        slideOverlay.Bounds = ClientRectangle;
+        slideOverlay.Visible = true;
+        slideOverlay.BringToFront();
+        shell.Visible = false;
+
+        // Start at the OLD position, so the first frame looks exactly like the screen did a moment ago.
+        sidebarShown = animFrom;
         animStart = Environment.TickCount64;
-        PlaceSide(InnerBounds()); // decide now whether the right panel fits at the final size
-
-        // JANK FIX: lay out the page ONCE, at the width it will have when the slide ends,
-        // and then don't touch it while sliding. Before, the whole page (cards, editor, drawings)
-        // was re-laid out on every frame, which made frames slow and uneven, and then the page
-        // "snapped" into place at the end.
-        var finalWidth = FinalWorkspaceWidth();
-        var finalMain = sideShown ? finalWidth - SidePanelWidth - 12 : finalWidth;
-        slideBodyWidth = Math.Max(0, finalMain - BodyPad * 2);
-        sliding = false;
-        body.Width = slideBodyWidth; // fires body.Resize, which lays the page out at its final width
-        sliding = true;              // from now on, size changes only clip the page; they don't re-lay it out
-
         sidebarTimer.Start();
-        AnimateSidebar();            // draw the first frame right away, so pressing the button reacts instantly
     }
 
-    /// <summary>
-    /// Time-based slide with an ease-out curve. The sidebar and the workspace's left edge move together (a smooth "push").
-    /// Only a few controls move per frame (sidebar, workspace, header); the page contents stay put until the end.
-    /// </summary>
+    /// <summary>One timer tick: move the sidebar a bit further (ease-out curve) and redraw the overlay.</summary>
     private void AnimateSidebar()
     {
         var t = Math.Min(1.0, (Environment.TickCount64 - animStart) / (double)AnimMs);
-        var eased = 1 - Math.Pow(1 - t, 3);
-
+        var eased = 1 - Math.Pow(1 - t, 3); // fast at first, gently slowing down at the end
         sidebarShown = (int)Math.Round(animFrom + (animTo - animFrom) * eased);
-        var inner = InnerBounds();
-        PlaceSidebar(inner);
-        PlaceWorkspace(inner);
+        slideOverlay?.Invalidate();
+        if (t >= 1) EndSlide();
+    }
 
-        if (t >= 1)
+    /// <summary>Shows the real controls again and frees the pictures.</summary>
+    private void EndSlide()
+    {
+        sidebarTimer.Stop();
+        sidebarShown = animTo;
+        LayoutShell(); // in case the window was resized during the slide
+        shell.Visible = true;
+        if (slideOverlay is not null) slideOverlay.Visible = false;
+        if (focusBeforeSlide is { IsDisposed: false, CanFocus: true }) focusBeforeSlide.Focus();
+        focusBeforeSlide = null;
+
+        slideBase?.Dispose(); slideBase = null;
+        slideSidebar?.Dispose(); slideSidebar = null;
+        slideWorkspace?.Dispose(); slideWorkspace = null;
+        slideSide?.Dispose(); slideSide = null;
+    }
+
+    /// <summary>Draws one frame of the slide using the pictures. Same positions as PlaceSidebar/PlaceWorkspace.</summary>
+    private void PaintSlideFrame(Graphics g)
+    {
+        if (slideBase is null) return;
+        g.DrawImageUnscaled(slideBase, 0, 0); // background + shell
+        var inner = InnerBounds();
+
+                // Sidebar: slides in from the left edge, cut off at the edge (like sidebarHost does for the real one).
+        if (sidebarShown > 0 && slideSidebar is not null)
         {
-            sidebarTimer.Stop();
-            sliding = false;
-            LayoutWorkspace(); // final size; re-lays out the page only if its size really changed (e.g. window resized mid-slide)
+            // The sidebar picture is a plain rectangle with a solid purple background, but the shell
+            // behind it has rounded corners. Clip to the shell's rounded shape so the picture's square
+            // corners don't cover them. This is the same shape RoundedPanel.PaintSurface draws for the shell.
+            using var shellShape = ModernTheme.RoundedRect(
+                new RectangleF(inner.X, inner.Y, inner.Width - 1, inner.Height - 1), shell.Radius);
+            var saved = g.Save();
+            g.SetClip(shellShape);
+            g.IntersectClip(new Rectangle(inner.X, inner.Y, sidebarShown, inner.Height)); // and the sliding edge
+            g.DrawImageUnscaled(slideSidebar, inner.X + sidebarShown - SidebarWidth, inner.Y);
+            g.Restore(saved);
         }
+        // Workspace: a white rounded card whose left edge follows the sidebar.
+        if (slideWorkspace is not null)
+        {
+            var left = inner.X + Math.Max(12, sidebarShown);
+            var card = new Rectangle(left, inner.Y + 12, Math.Max(0, inner.Right - 12 - left), Math.Max(0, inner.Height - 24));
+            if (card.Width > 2 && card.Height > 2)
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using var path = ModernTheme.RoundedRect(new RectangleF(card.X, card.Y, card.Width - 1, card.Height - 1), workspace.Radius);
+                using (var white = new SolidBrush(Color.White)) g.FillPath(white, path);
+
+                // Copy the picture, leaving out its right-hand rounded corners: the card's own white
+                // rounded right edge (drawn above) is used instead, so the corners always sit at the card's edge.
+                const int cornerSpace = 32;
+                var copyWidth = Math.Max(0, Math.Min(slideWorkspace.Width, card.Width) - cornerSpace);
+                var saved = g.Save();
+                g.SetClip(path);
+                g.DrawImage(slideWorkspace, new Rectangle(card.X, card.Y, copyWidth, slideWorkspace.Height),
+                    new Rectangle(0, 0, copyWidth, slideWorkspace.Height), GraphicsUnit.Pixel);
+                g.Restore(saved);
+            }
+        }
+
+        // Right panel: never moves, drawn on top.
+        if (slideSide is not null) g.DrawImageUnscaled(slideSide, slideSideBounds.Location);
+    }
+
+    /// <summary>
+    /// Takes a picture of a control and everything inside it.
+    /// solidBack temporarily replaces a transparent background, so the picture has no see-through corners.
+    /// </summary>
+    private static Bitmap Snapshot(Control control, Color? solidBack)
+    {
+        var oldBack = control.BackColor;
+        if (solidBack is { } back) control.BackColor = back;
+        var bitmap = new Bitmap(Math.Max(1, control.Width), Math.Max(1, control.Height), PixelFormat.Format32bppPArgb);
+        control.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+        if (solidBack is not null) control.BackColor = oldBack;
+        return bitmap;
+    }
+
+    /// <summary>The control that shows the slide. It paints itself in one go (no children), which is what makes it fast.</summary>
+    private sealed class SlideOverlay : Control
+    {
+        public SlideOverlay()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
+                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+               // Hidden: tells the Visual Studio designer not to try saving this property (it holds code, not a setting).
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public Action<Graphics>? PaintFrame { get; set; }
+
+        protected override void OnPaint(PaintEventArgs e) => PaintFrame?.Invoke(e.Graphics);
     }
 
     /// <summary>The workspace width at rest (used to decide whether the right panel fits).</summary>
@@ -453,9 +588,28 @@ internal sealed class ModernStudyNestForm : Form
 
         body = new Panel { BackColor = Color.White };
 
-        toastLabel = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.White, BackColor = Color.Transparent, Font = ModernTheme.Ui(10, FontStyle.Bold) };
+        toastLabel = new Label { TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.White, BackColor = Color.Transparent, Font = ModernTheme.Ui(10, FontStyle.Bold) };
+        // UNDO: a clickable word on the toast. Undo is friendlier than an "Are you sure?" box:
+        // the user isn't interrupted, and a mistake can still be fixed (HCI: user control and freedom).
+        toastUndo = new Label
+        {
+            Text = "Undo",
+            TextAlign = ContentAlignment.MiddleCenter,
+            ForeColor = Color.FromArgb(196, 181, 253), // light lavender, so it reads as a link on the dark toast
+            BackColor = Color.Transparent,
+            Font = ModernTheme.Ui(10, FontStyle.Bold | FontStyle.Underline),
+            Cursor = Cursors.Hand,
+            Visible = false
+        };
+        toastUndo.Click += (_, _) =>
+        {
+            var undo = pendingUndo;
+            HideToast();      // also clears pendingUndo, so Undo can't run twice
+            undo?.Invoke();
+        };
         toast = new RoundedPanel { Fill = ModernTheme.Ink, Radius = 20, Visible = false, Size = new Size(160, 40) };
         toast.Controls.Add(toastLabel);
+        toast.Controls.Add(toastUndo);
 
         BuildSide();
         workspace.Controls.AddRange([toggle, titleLabel, search, body, toast]);
@@ -473,25 +627,48 @@ internal sealed class ModernStudyNestForm : Form
         search.SetBounds(mainWidth - pad - searchWidth, 22, searchWidth, 42);
         var titleLeft = toggle.Right + 14;
         titleLabel.SetBounds(titleLeft, 22, Math.Max(0, search.Left - 14 - titleLeft), 42);
-        var bodyWidth = Math.Max(0, mainWidth - pad * 2);
-        // While sliding, the page was already laid out at its final width (see ToggleSidebar).
-        // Keeping body no wider than that means it only clips/reveals the page instead of re-laying it out.
-        if (sliding) bodyWidth = Math.Min(bodyWidth, slideBodyWidth);
-        body.SetBounds(pad, 86, bodyWidth, Math.Max(0, h - 86 - 18));
+        body.SetBounds(pad, 86, Math.Max(0, mainWidth - pad * 2), Math.Max(0, h - 86 - 18));
         toast.Location = new Point((w - toast.Width) / 2, Math.Max(0, h - 76));
     }
 
     private void SetTitle(string text) => titleLabel.Text = text;
 
-    private void ShowToast(string text)
+    /// <summary>
+    /// Shows a short message at the bottom of the workspace.
+    /// With an undo action it also shows an "Undo" link and stays a bit longer (5 seconds) so there is time to click it.
+    /// </summary>
+    private void ShowToast(string text, Action? undo = null)
     {
+        pendingUndo = undo;
         toastLabel.Text = text;
-        toast.Width = TextRenderer.MeasureText(text, toastLabel.Font).Width + 56;
+        var textWidth = TextRenderer.MeasureText(text, toastLabel.Font).Width;
+        if (undo is null)
+        {
+            toastUndo.Visible = false;
+            toast.Width = textWidth + 56;
+            toastLabel.SetBounds(0, 0, toast.Width, toast.Height);
+        }
+        else
+        {
+            var undoWidth = TextRenderer.MeasureText(toastUndo.Text, toastUndo.Font).Width + 8;
+            toast.Width = 28 + textWidth + 16 + undoWidth + 24;
+            toastLabel.SetBounds(28, 0, textWidth, toast.Height);
+            toastUndo.SetBounds(toastLabel.Right + 16, 0, undoWidth, toast.Height);
+            toastUndo.Visible = true;
+        }
         toast.Location = new Point((workspace.Width - toast.Width) / 2, Math.Max(0, workspace.Height - 76));
         toast.Visible = true;
         toast.BringToFront();
         toastTimer.Stop();
+        toastTimer.Interval = undo is null ? 1800 : 5000;
         toastTimer.Start();
+    }
+
+    private void HideToast()
+    {
+        toastTimer.Stop();
+        toast.Visible = false;
+        pendingUndo = null; // after the toast is gone, there is nothing left to undo
     }
 
     // ---------------------------------------------------------------- right panel (calendar, reminders, highlights)
@@ -555,7 +732,10 @@ internal sealed class ModernStudyNestForm : Form
                 ForeColor = ModernTheme.Muted,
                 BackColor = Color.Transparent,
                 Location = new Point(12, 4),
-                Size = new Size(SidePanelWidth - 48, 40)
+                // Wrap at this width and grow as tall as needed. The old fixed 40 px height hid the
+                // second line ("press Add.") when Windows display scaling makes the text bigger.
+                AutoSize = true,
+                MaximumSize = new Size(SidePanelWidth - 48, 0)
             });
         }
         else
@@ -665,9 +845,9 @@ internal sealed class ModernStudyNestForm : Form
         var moveNotebook = new PillButton("Move notebook to Trash", Glyph.Trash, PillStyle.Outline);
         moveNotebook.Click += (_, _) =>
         {
-            if (MessageBox.Show(this, "Move this notebook and its pages to Trash?", "Move Notebook to Trash",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            service.MoveToTrash(selectedNotebook);
+            // No "Are you sure?" box: moving to Trash is safe now (it can be undone or restored), so we offer Undo instead.
+            var trashed = selectedNotebook;
+            service.MoveToTrash(trashed);
             var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
             if (nextNotebook is not null)
             {
@@ -676,6 +856,14 @@ internal sealed class ModernStudyNestForm : Form
             }
             RefreshNotebooks();
             ShowPage();
+            ShowToast("Notebook moved to Trash", () =>
+            {
+                service.Restore(trashed);
+                selectedNotebook = trashed;
+                selectedPage = service.GetFirstActivePage(trashed);
+                RefreshNotebooks();
+                ShowPage();
+            });
         };
 
         // LOCK: locked notebook -> show only the unlock card and stop. No page info is drawn, so nothing leaks.
@@ -755,11 +943,21 @@ internal sealed class ModernStudyNestForm : Form
         AddTool(tools, "Draw", FontStyle.Regular, AddDrawing, Glyph.Edit);
         AddTool(tools, "Move to trash", FontStyle.Regular, () =>
         {
-            if (MessageBox.Show(this, "Are you sure you want to move this page to Trash?", "Move to Trash",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            service.MoveToTrash(selectedPage);
-            selectedPage = service.GetFirstActivePage(selectedNotebook);
+            // No "Are you sure?" box: the page only goes to Trash, and the toast offers Undo.
+            var trashedPage = selectedPage;
+            var owner = selectedNotebook;
+            service.MoveToTrash(trashedPage);
+            selectedPage = service.GetFirstActivePage(owner);
             ShowPage();
+            ShowToast("Page moved to Trash", () =>
+            {
+                service.Restore(trashedPage);
+                if (owner.Deleted) { ShowToast("Page restored (its notebook is in Trash)"); return; }
+                selectedNotebook = owner;
+                selectedPage = trashedPage;
+                RefreshNotebooks();
+                ShowPage();
+            });
         }, Glyph.Trash);
         // LOCK: menu button (Set password / Lock now / Remove lock) for this page, at the end of the toolbar.
         tools.Controls.Add(lockUi.CreateMenuButton("Page lock", "this page", selectedPage, RefreshAll));
@@ -979,9 +1177,25 @@ internal sealed class ModernStudyNestForm : Form
         body.Controls.AddRange([pagesTab, notebooksTab]);
 
         var y = 58;
-
-        void AddTrashRow(string title, string deleteAccessibleName, Action viewAction, Action restoreAction, Action deleteAction)
+        if (NotebookService.TrashDays > 0)
         {
+            // Tell users the rule up front, so nothing disappears by surprise.
+            body.Controls.Add(new Label
+            {
+                Text = $"Items in Trash can be restored. They are erased for good after {NotebookService.TrashDays} days.",
+                ForeColor = ModernTheme.Muted,
+                BackColor = Color.Transparent,
+                Font = ModernTheme.Ui(9),
+                AutoSize = true,
+                Location = new Point(4, y)
+            });
+            y += 30;
+        }
+
+        void AddTrashRow(string title, DateTime? deletedAt, string deleteAccessibleName, Action viewAction, Action restoreAction, Action deleteAction)
+        {
+            var timeLeft = NotebookService.TrashTimeLeft(deletedAt); // e.g. "27 days left"
+
             var view = new PillButton("", Glyph.View, PillStyle.Soft)
             {
                 AccessibleName = "View content"
@@ -1010,7 +1224,7 @@ internal sealed class ModernStudyNestForm : Form
             };
             var label = new Label
             {
-                Text = title,
+                Text = timeLeft == "" ? title : $"{title}   \u00B7   {timeLeft}",
                 Font = ModernTheme.Ui(11, FontStyle.Bold),
                 ForeColor = ModernTheme.Ink,
                 BackColor = Color.Transparent,
@@ -1056,7 +1270,7 @@ internal sealed class ModernStudyNestForm : Form
             foreach (var notebook in notebooks)
             {
                 var title = locks.IsLocked(notebook) ? "Locked notebook" : notebook.Name;
-                AddTrashRow(title, "Permanently delete notebook", () =>
+                AddTrashRow(title, notebook.DeletedAt, "Permanently delete notebook", () =>
                     ModernDialogs.ViewNotebookPages(this, notebook, title, page => locks.IsHidden(notebook, page)), () =>
                 {
                     var selectRestoredNotebook = selectedNotebook.Deleted;
@@ -1070,8 +1284,8 @@ internal sealed class ModernStudyNestForm : Form
                     ShowTrash(TrashKind.Notebooks);
                 }, () =>
                 {
-                    if (MessageBox.Show(this, "Permanently delete this notebook and all its pages? This cannot be undone.", "Delete Notebook Permanently",
-                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    if (!ModernDialogs.ConfirmDelete(this, "Delete notebook forever?", title,
+                            "and all of its pages will be permanently erased.")) return;
                     service.PermanentlyDelete(notebook);
                     ShowTrash(TrashKind.Notebooks);
                 });
@@ -1084,7 +1298,7 @@ internal sealed class ModernStudyNestForm : Form
             {
                 var owner = service.Notebooks.First(n => n.Pages.Contains(page));
                 var title = locks.IsHidden(owner, page) ? "Locked page" : page.Title;
-                AddTrashRow(title, "Permanently delete page", () =>
+                AddTrashRow(title, page.DeletedAt, "Permanently delete page", () =>
                 {
                     var content = locks.IsHidden(owner, page)
                         ? "This page or its notebook is locked. Its content is hidden."
@@ -1096,8 +1310,8 @@ internal sealed class ModernStudyNestForm : Form
                     ShowTrash(TrashKind.Pages);
                 }, () =>
                 {
-                    if (MessageBox.Show(this, "Permanently delete this page? This cannot be undone.", "Delete Page Permanently",
-                            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                    if (!ModernDialogs.ConfirmDelete(this, "Delete page forever?", title,
+                            "will be permanently erased, including its drawings.")) return;
                     service.PermanentlyDelete(page);
                     ShowTrash(TrashKind.Pages);
                 });
@@ -1149,7 +1363,7 @@ internal sealed class ModernStudyNestForm : Form
     {
         var old = body;
         var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
-        fresh.Resize += (_, _) => { if (!sliding) layoutBody?.Invoke(); };
+        fresh.Resize += (_, _) => layoutBody?.Invoke();
         body = fresh;
         layoutBody = null;
         workspace.Controls.Add(fresh);
