@@ -10,12 +10,13 @@ namespace StudyNest.Services;
 public sealed class NotebookService
 {
     private readonly NotebookRepository repository = new();
+    private readonly TrashService trash;
 
     /// <summary>
     /// How long items stay in Trash before they are erased for good (like Google Drive and Windows' Recycle Bin).
     /// Until then the user can restore them. Set it to 0 to keep Trash forever.
     /// </summary>
-    public static readonly int TrashDays = 30; // "static readonly" (not const) so the "0 = keep forever" check doesn't trigger warning CS0162
+    public static readonly int TrashDays = TrashService.TrashDays;
 
     /// <summary>All notebooks (including the ones in Trash), loaded from the database.</summary>
     public List<Notebook> Notebooks { get; }
@@ -25,12 +26,14 @@ public sealed class NotebookService
     /// The window listens to it and schedules a save. This way the service doesn't need to know about the window.
     /// </summary>
     public event Action? Changed;
+    internal void RaiseChanged() => Changed?.Invoke();
 
     public NotebookService()
     {
         Database.CreateTables(); // safe to call every time: it only creates what is missing
         Notebooks = repository.LoadAll();
-        var changed = PurgeOldTrash(); // erase what has been in Trash longer than TrashDays
+        trash = new TrashService(this);
+        var changed = trash.PurgeOldTrash(); // erase what has been in Trash longer than TrashDays
 
         // Pages written with the old toolbar contain symbols like **bold** or ==highlight==.
         // Turn them into real formatting once; after the save below they are gone for good.
@@ -46,28 +49,8 @@ public sealed class NotebookService
         if (changed) Save();
     }
 
-    /// <summary>
-    /// Erases notebooks and pages that went to Trash more than TrashDays ago.
-    /// Runs once when the app starts. Returns true if anything was erased.
-    /// </summary>
-    private bool PurgeOldTrash()
-    {
-        if (TrashDays <= 0) return false; // 0 = keep Trash forever
-        var cutoff = DateTime.Now.AddDays(-TrashDays);
-        // "DeletedAt < cutoff" is false when DeletedAt is null, so items that are not in Trash are never touched.
-        var removed = Notebooks.RemoveAll(n => n.DeletedAt < cutoff);
-        foreach (var notebook in Notebooks)
-            removed += notebook.Pages.RemoveAll(p => p.DeletedAt < cutoff);
-        return removed > 0;
-    }
-
     /// <summary>Text like "27 days left" for the Trash screen.</summary>
-    public static string TrashTimeLeft(DateTime? deletedAt)
-    {
-        if (TrashDays <= 0 || deletedAt is null) return "";
-        var daysLeft = TrashDays - (int)(DateTime.Now - deletedAt.Value).TotalDays;
-        return daysLeft <= 1 ? "erased tomorrow" : $"{daysLeft} days left";
-    }
+    public static string TrashTimeLeft(DateTime? deletedAt) => TrashService.TrashTimeLeft(deletedAt);
 
     /// <summary>Writes all notebooks to the database.</summary>
     public void Save() => repository.SaveAll(Notebooks);
@@ -105,55 +88,44 @@ public sealed class NotebookService
 
     public void MoveToTrash(PageNote page)
     {
-        page.DeletedAt = DateTime.Now; // only marks it; nothing is erased
-        Changed?.Invoke();
+        trash.MoveToTrash(page);
     }
 
     public void MoveToTrash(Notebook notebook)
     {
-        notebook.DeletedAt = DateTime.Now;
-        Changed?.Invoke();
+        trash.MoveToTrash(notebook);
     }
 
     public void Restore(PageNote page)
     {
-        page.DeletedAt = null;
-        Changed?.Invoke();
+        trash.Restore(page);
     }
 
     public void Restore(Notebook notebook)
     {
-        notebook.DeletedAt = null;
-        Changed?.Invoke();
+        trash.Restore(notebook);
     }
 
     /// <summary>Removes a page for good. The next save removes it from the database too.</summary>
     public void PermanentlyDelete(PageNote page)
     {
-        var notebook = Notebooks.FirstOrDefault(n => n.Pages.Contains(page));
-        if (notebook is null) return; // already gone (e.g. its notebook was deleted first)
-        notebook.Pages.Remove(page);
-        Changed?.Invoke();
+        trash.PermanentlyDelete(page);
     }
 
     /// <summary>Removes a notebook and all its pages for good.</summary>
     public void PermanentlyDelete(Notebook notebook)
     {
-        Notebooks.Remove(notebook);
-        Changed?.Invoke();
+        trash.PermanentlyDelete(notebook);
     }
 
     /// <summary>Notebooks that are in Trash.</summary>
-    public IEnumerable<Notebook> GetTrashNotebooks() => Notebooks.Where(n => n.Deleted);
+    public IEnumerable<Notebook> GetTrashNotebooks() => trash.GetTrashNotebooks();
 
     /// <summary>
     /// Pages in Trash. Pages of a trashed notebook are left out:
     /// they show up when you open that notebook from the Notebooks trash tab.
     /// </summary>
-    public IEnumerable<PageNote> GetTrash()
-    {
-        return GetActiveNotebooks().SelectMany(n => n.Pages).Where(p => p.Deleted);
-    }
+    public IEnumerable<PageNote> GetTrash() => trash.GetTrashPages();
 
     public IEnumerable<PageNote> GetHighlightedPages(Notebook notebook)
     {
