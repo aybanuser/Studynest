@@ -37,19 +37,16 @@ internal sealed partial class ModernStudyNestForm
         body.Controls.AddRange([pagesTab, notebooksTab]);
 
         var y = 58;
-        if (NotebookService.TrashDays > 0)
+        body.Controls.Add(new Label
         {
-            body.Controls.Add(new Label
-            {
-                Text = $"Items in Trash can be restored. They are erased for good after {NotebookService.TrashDays} days.",
-                ForeColor = ModernTheme.Muted,
-                BackColor = Color.Transparent,
-                Font = ModernTheme.Ui(9),
-                AutoSize = true,
-                Location = new Point(4, y)
-            });
-            y += 30;
-        }
+            Text = $"Items in Trash can be restored. They are erased for good after {NotebookService.TrashDays} days.",
+            ForeColor = ModernTheme.Muted,
+            BackColor = Color.Transparent,
+            Font = ModernTheme.Ui(9),
+            AutoSize = true,
+            Location = new Point(4, y)
+        });
+        y += 30;
 
         void AddTrashRow(string title, DateTime? deletedAt, string deleteAccessibleName, Action viewAction, Action restoreAction, Action deleteAction)
         {

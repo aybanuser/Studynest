@@ -16,30 +16,38 @@ public sealed class TrashService
 
     public bool PurgeOldTrash()
     {
-        if (TrashDays <= 0) return false;
-        var cutoff = DateTime.Now.AddDays(-TrashDays);
-        var removed = service.Notebooks.RemoveAll(n => n.DeletedAt < cutoff);
+        var now = DateTime.Now;
+        var cutoff = now.AddDays(-TrashDays);
+
+        var removed = service.Notebooks.RemoveAll(n =>
+            n.DeletedAt is { } deletedAt && deletedAt < cutoff);
         foreach (var notebook in service.Notebooks)
-            removed += notebook.Pages.RemoveAll(p => p.DeletedAt < cutoff);
+        {
+            removed += notebook.Pages.RemoveAll(p =>
+                p.DeletedAt is { } deletedAt && deletedAt < cutoff);
+        }
         return removed > 0;
     }
 
     public static string TrashTimeLeft(DateTime? deletedAt)
     {
-        if (TrashDays <= 0 || deletedAt is null) return "";
-        var daysLeft = TrashDays - (int)(DateTime.Now - deletedAt.Value).TotalDays;
+        if (deletedAt is null) return "";
+        var elapsed = DateTime.Now - deletedAt.Value;
+        var daysLeft = elapsed.TotalDays < 0
+            ? TrashDays
+            : TrashDays - (int)elapsed.TotalDays;
         return daysLeft <= 1 ? "erased tomorrow" : $"{daysLeft} days left";
     }
 
     public void MoveToTrash(PageNote page)
     {
-        page.DeletedAt = DateTime.Now;
+        page.DeletedAt ??= DateTime.Now;
         service.RaiseChanged();
     }
 
     public void MoveToTrash(Notebook notebook)
     {
-        notebook.DeletedAt = DateTime.Now;
+        notebook.DeletedAt ??= DateTime.Now;
         service.RaiseChanged();
     }
 
