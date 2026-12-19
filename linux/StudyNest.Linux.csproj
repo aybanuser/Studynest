@@ -1,0 +1,44 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>StudyNest.Linux</RootNamespace>
+    <AssemblyName>StudyNest</AssemblyName>
+    <RollForward>Major</RollForward>
+    <!-- Avalonia's Watermark property is flagged obsolete in newer 11.x versions; it still works. -->
+    <NoWarn>$(NoWarn);CS0618</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.0" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.0" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.0" />
+    <PackageReference Include="Avalonia.AvaloniaEdit" Version="11.3.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+  </ItemGroup>
+
+  <!--
+    Shared code, linked from the Windows app (NOT copied), so the original files stay untouched
+    and a fix there reaches both versions. These files contain no Windows Forms code.
+  -->
+  <ItemGroup>
+    <Compile Include="..\Models\**\*.cs" LinkBase="Shared\Models" />
+    <Compile Include="..\Services\**\*.cs" LinkBase="Shared\Services" />
+    <Compile Include="..\ModernUI\ReminderStore.cs" LinkBase="Shared\ModernUI" />
+  </ItemGroup>
+
+  <!--
+    The shared Models/Services use System.Drawing's Point, Size and Color (the Windows Forms project gets
+    them from implicit usings). These aliases give the linked files the same names.
+    In the Linux UI code, Avalonia's types are always written out in full (Avalonia.Point, ...).
+  -->
+  <ItemGroup>
+    <Using Include="System.Drawing.Point" Alias="Point" />
+    <Using Include="System.Drawing.Size" Alias="Size" />
+    <Using Include="System.Drawing.Color" Alias="Color" />
+  </ItemGroup>
+
+</Project>
