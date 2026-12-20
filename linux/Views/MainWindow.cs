@@ -352,6 +352,23 @@ internal sealed partial class MainWindow : Window
     /// <summary>Shows a new screen in the middle of the window (the old one is thrown away).</summary>
     private void SwapBody(Func<Control> build) => bodyHost.Child = build();
 
+    private void RefreshCurrentView()
+    {
+        RefreshNotebooks();
+        switch (currentView)
+        {
+            case ViewKind.Notes:
+                ShowPage();
+                break;
+            case ViewKind.Study:
+                ShowStudyList();
+                break;
+            case ViewKind.Trash:
+                ShowTrash(currentTrashKind);
+                break;
+        }
+    }
+
     private static string FirstLetter(string? text) =>
         string.IsNullOrWhiteSpace(text) ? "•" : char.ToUpperInvariant(text.Trim()[0]).ToString();
 

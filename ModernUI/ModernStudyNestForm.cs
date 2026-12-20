@@ -572,15 +572,77 @@ internal sealed partial class ModernStudyNestForm : Form
             var captured = notebook;
             item.Click += (_, _) =>
             {
-                selectedNotebook = captured;
-                selectedPage = service.GetFirstActivePage(captured);
-                RefreshNotebooks();
-                ShowPage();
+                OpenNotebook(captured);
             };
+
+            var contextMenu = new ContextMenuStrip
+            {
+                Font = ModernTheme.Ui(10),
+                ShowImageMargin = false
+            };
+            contextMenu.Items.Add("Open notebook", null, (_, _) => OpenNotebook(captured));
+            contextMenu.Items.Add(new ToolStripSeparator());
+            lockUi.AddMenuItems(contextMenu, "this notebook", captured, RefreshCurrentView);
+            contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add("Move to Trash", null, (_, _) => MoveNotebookToTrash(captured));
+            item.ContextMenuStrip = contextMenu;
+            item.Disposed += (_, _) => contextMenu.Dispose();
+
             notebookList.Controls.Add(item);
         }
         notebookList.ResumeLayout();
         NativeUi.Thaw(notebookList);
+    }
+
+    private void OpenNotebook(Notebook notebook)
+    {
+        selectedNotebook = notebook;
+        selectedPage = service.GetFirstActivePage(notebook);
+        RefreshNotebooks();
+        ShowPage();
+    }
+
+    private void MoveNotebookToTrash(Notebook notebook)
+    {
+        var wasSelected = notebook == selectedNotebook;
+        service.MoveToTrash(notebook);
+
+        if (wasSelected)
+        {
+            var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
+            if (nextNotebook is not null)
+            {
+                selectedNotebook = nextNotebook;
+                selectedPage = service.GetFirstActivePage(nextNotebook);
+            }
+        }
+
+        RefreshCurrentView();
+        ShowToast("Notebook moved to Trash", () =>
+        {
+            service.Restore(notebook);
+            selectedNotebook = notebook;
+            selectedPage = service.GetFirstActivePage(notebook);
+            RefreshNotebooks();
+            ShowPage();
+        });
+    }
+
+    private void RefreshCurrentView()
+    {
+        RefreshNotebooks();
+        switch (currentView)
+        {
+            case ViewKind.Notes:
+                ShowPage();
+                break;
+            case ViewKind.Study:
+                ShowStudyList();
+                break;
+            case ViewKind.Trash:
+                ShowTrash(currentTrashKind);
+                break;
+        }
     }
 
     // LOCK: redraw the sidebar (lock icons) AND the page. Used after any lock change or unlock.
@@ -868,28 +930,7 @@ internal sealed partial class ModernStudyNestForm : Form
         }
 
         var moveNotebook = new PillButton("Move notebook to Trash", Glyph.Trash, PillStyle.Outline);
-        moveNotebook.Click += (_, _) =>
-        {
-            // No "Are you sure?" box: moving to Trash is safe now (it can be undone or restored), so we offer Undo instead.
-            var trashed = selectedNotebook;
-            service.MoveToTrash(trashed);
-            var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
-            if (nextNotebook is not null)
-            {
-                selectedNotebook = nextNotebook;
-                selectedPage = service.GetFirstActivePage(nextNotebook);
-            }
-            RefreshNotebooks();
-            ShowPage();
-            ShowToast("Notebook moved to Trash", () =>
-            {
-                service.Restore(trashed);
-                selectedNotebook = trashed;
-                selectedPage = service.GetFirstActivePage(trashed);
-                RefreshNotebooks();
-                ShowPage();
-            });
-        };
+        moveNotebook.Click += (_, _) => MoveNotebookToTrash(selectedNotebook);
 
         // LOCK: locked notebook -> show only the unlock card and stop. No page info is drawn, so nothing leaks.
         if (locks.IsLocked(selectedNotebook))

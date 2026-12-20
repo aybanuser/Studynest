@@ -260,25 +260,30 @@ internal sealed partial class MainWindow
     }
 
     /// <summary>"Move notebook to Trash": no confirmation, because the toast offers Undo.</summary>
-    private void MoveNotebookToTrash()
-    {
-        var trashed = selectedNotebook;
-        service.MoveToTrash(trashed);
+    private void MoveNotebookToTrash() => MoveNotebookToTrash(selectedNotebook);
 
-        var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
-        if (nextNotebook is not null)
+    private void MoveNotebookToTrash(Notebook notebook)
+    {
+        var wasSelected = notebook == selectedNotebook;
+        service.MoveToTrash(notebook);
+
+        if (wasSelected)
         {
-            selectedNotebook = nextNotebook;
-            selectedPage = service.GetFirstActivePage(nextNotebook);
+            var nextNotebook = service.GetActiveNotebooks().FirstOrDefault();
+            if (nextNotebook is not null)
+            {
+                selectedNotebook = nextNotebook;
+                selectedPage = service.GetFirstActivePage(nextNotebook);
+            }
         }
-        RefreshNotebooks();
-        ShowPage();
+
+        RefreshCurrentView();
 
         ShowToast("Notebook moved to Trash", () =>
         {
-            service.Restore(trashed);
-            selectedNotebook = trashed;
-            selectedPage = service.GetFirstActivePage(trashed);
+            service.Restore(notebook);
+            selectedNotebook = notebook;
+            selectedPage = service.GetFirstActivePage(notebook);
             RefreshNotebooks();
             ShowPage();
         });

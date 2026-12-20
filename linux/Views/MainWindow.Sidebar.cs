@@ -130,13 +130,31 @@ internal sealed partial class MainWindow
             var captured = notebook;
             item.Click += (_, _) =>
             {
-                selectedNotebook = captured;
-                selectedPage = service.GetFirstActivePage(captured);
-                RefreshNotebooks();
-                ShowPage();
+                OpenNotebook(captured);
             };
+
+            var contextMenu = new ContextMenu();
+            var open = new MenuItem { Header = "Open notebook" };
+            open.Click += (_, _) => OpenNotebook(captured);
+            contextMenu.Items.Add(open);
+            contextMenu.Items.Add(new Separator());
+            lockUi.AddMenuItems(contextMenu, "this notebook", captured, RefreshCurrentView);
+            contextMenu.Items.Add(new Separator());
+            var moveToTrash = new MenuItem { Header = "Move to Trash" };
+            moveToTrash.Click += (_, _) => MoveNotebookToTrash(captured);
+            contextMenu.Items.Add(moveToTrash);
+            item.ContextMenu = contextMenu;
+
             notebookList.Children.Add(item);
         }
+    }
+
+    private void OpenNotebook(Notebook notebook)
+    {
+        selectedNotebook = notebook;
+        selectedPage = service.GetFirstActivePage(notebook);
+        RefreshNotebooks();
+        ShowPage();
     }
 
     // LOCK: redraw the sidebar (lock icons) AND the page. Used after any lock change or unlock.

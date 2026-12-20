@@ -25,6 +25,16 @@ internal sealed class ModernLockUi(LockService locks, Form owner)
         // The menu's items depend on the state when the screen was built.
         // That is fine because every action calls refresh(), which rebuilds the screen.
         var menu = new ContextMenuStrip { Font = ModernTheme.Ui(10), ShowImageMargin = false };
+        AddMenuItems(menu, itemName, item, refresh);
+
+        button.Click += (_, _) => menu.Show(button, new Point(0, button.Height + 4)); // open just below the button
+        button.Disposed += (_, _) => menu.Dispose(); // free the menu with the button
+        return button;
+    }
+
+    public void AddMenuItems(ContextMenuStrip menu, string itemName, ILockable item, Action refresh)
+    {
+        var hasLock = locks.HasLock(item);
         if (!hasLock)
         {
             menu.Items.Add("Set password...", null, (_, _) => SetPassword(item, refresh));
@@ -34,10 +44,6 @@ internal sealed class ModernLockUi(LockService locks, Form owner)
             menu.Items.Add("Lock now", null, (_, _) => { locks.LockNow(item); refresh(); });
             menu.Items.Add("Remove lock...", null, (_, _) => RemoveLock(item, itemName, refresh));
         }
-
-        button.Click += (_, _) => menu.Show(button, new Point(0, button.Height + 4)); // open just below the button
-        button.Disposed += (_, _) => menu.Dispose(); // free the menu with the button
-        return button;
     }
 
     /// <summary>

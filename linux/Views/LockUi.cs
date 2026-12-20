@@ -26,9 +26,16 @@ internal sealed class LockUi(LockService locks, Window owner)
         var hasLock = locks.HasLock(item);
         var button = new PillButton(label, hasLock ? Icons.Lock : Icons.Unlock, PillStyle.Outline);
 
-        // The menu depends on the state when the screen was built. That is fine because every
-        // action calls refresh(), which rebuilds the screen.
         var menu = new ContextMenu();
+        AddMenuItems(menu, itemName, item, refresh);
+        button.Click += (_, _) => menu.Open(button);
+        return button;
+    }
+
+    public void AddMenuItems(ContextMenu menu, string itemName, ILockable item, Action refresh)
+    {
+        // The menu depends on the state when the screen was built. Every action refreshes it.
+        var hasLock = locks.HasLock(item);
         if (!hasLock)
         {
             menu.Items.Add(MenuEntry("Set password...", () => SetPassword(item, refresh)));
@@ -38,9 +45,6 @@ internal sealed class LockUi(LockService locks, Window owner)
             menu.Items.Add(MenuEntry("Lock now", () => { locks.LockNow(item); refresh(); }));
             menu.Items.Add(MenuEntry("Remove lock...", () => RemoveLock(item, itemName, refresh)));
         }
-
-        button.Click += (_, _) => menu.Open(button);
-        return button;
     }
 
     /// <summary>
