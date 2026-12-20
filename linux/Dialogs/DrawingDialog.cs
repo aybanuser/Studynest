@@ -74,7 +74,7 @@ internal sealed class DrawingDialog : Window
         Grid.SetRow(bar, 1);
 
         var root = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
-        root.Children.Add(canvas);
+        root.Children.Add(frame);
         root.Children.Add(bar);
         Content = root;
     }
