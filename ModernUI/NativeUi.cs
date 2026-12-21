@@ -10,6 +10,14 @@ namespace StudyNest.ModernUI;
 internal static class NativeUi
 {
     private const int WM_SETREDRAW = 0x000B;
+    private const int GWL_EXSTYLE = -20;               // "extended style" settings of a window
+    private const int WS_EX_COMPOSITED = 0x02000000;   // paint the whole window off-screen first
+
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
@@ -26,5 +34,21 @@ internal static class NativeUi
         if (!control.IsHandleCreated) return;
         SendMessage(control.Handle, WM_SETREDRAW, (IntPtr)1, IntPtr.Zero);
         control.Invalidate(true);
+    }
+
+    /// <summary>
+    /// Turns "composited" painting on or off for a window. When on, Windows paints the whole window
+    /// into a hidden image first and shows it in one go, which stops flicker while resizing.
+    /// We only switch it on WHILE the user drags the window edge (see ModernStudyNestForm):
+    /// left on all the time, every blink of the text cursor made Windows repaint the whole window,
+    /// which made text flicker.
+    /// </summary>
+    public static void SetComposited(Control control, bool on)
+    {
+        if (!control.IsHandleCreated) return;
+        var style = GetWindowLong(control.Handle, GWL_EXSTYLE);
+        style = on ? style | WS_EX_COMPOSITED : style & ~WS_EX_COMPOSITED;
+        SetWindowLong(control.Handle, GWL_EXSTYLE, style);
+        if (!on) control.Invalidate(true); // one clean repaint after resizing ends
     }
 }
