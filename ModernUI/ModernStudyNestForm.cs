@@ -105,8 +105,8 @@ internal sealed partial class ModernStudyNestForm : Form
         KeyDown += StudyNestForm_KeyDown;
         // FLICKER FIX: paint off-screen only while the user drags the window edge (smooth resizing),
         // and normally otherwise (so the blinking text cursor doesn't repaint the whole window).
-        ResizeBegin += (_, _) => NativeUi.SetComposited(this, true);
-        ResizeEnd += (_, _) => NativeUi.SetComposited(this, false);
+        ResizeBegin += (_, _) => { isResizing = true; NativeUi.SetComposited(this, true); };
+        ResizeEnd += (_, _) => { isResizing = false; NativeUi.SetComposited(this, false); };
         lockUi = new ModernLockUi(locks, this); // must be created before BuildShell/ShowPage use it
         service.Changed += MarkChanged; // new page, trash, restore, new notebook
         locks.Changed += MarkChanged;   // password set or removed
@@ -1819,7 +1819,10 @@ internal sealed partial class ModernStudyNestForm : Form
         menu.Closed += (_, _) =>
         {
             if (ReferenceEquals(searchSuggestions, menu)) searchSuggestions = null;
-            menu.Dispose();
+            // CRASH FIX: don't dispose the menu here. Windows is still finishing closing it when Closed runs,
+            // and touching a disposed menu throws ObjectDisposedException (the app closed on the next click,
+            // e.g. the minimize button). Dispose it a moment later instead, once closing has finished.
+            DisposeLater(menu);
         };
         menu.Show(search, new Point(0, search.Height + 4));
     }
@@ -1841,8 +1844,19 @@ internal sealed partial class ModernStudyNestForm : Form
         var menu = searchSuggestions;
         searchSuggestions = null;
         if (menu is null) return;
-        menu.Close();
-        menu.Dispose();
+        // An open menu disposes itself after closing (see the Closed handler above);
+        // one that was never shown has no Closed event coming, so dispose it here.
+        if (menu.Visible) menu.Close();
+        else DisposeLater(menu);
+    }
+
+    /// <summary>
+    /// Disposes a menu after the current message has been handled, so WinForms can finish closing it first.
+    /// </summary>
+    private void DisposeLater(ContextMenuStrip menu)
+    {
+        if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(menu.Dispose));
+        else menu.Dispose();
     }
 
     private void AddNotebook()
@@ -1861,28 +1875,57 @@ internal sealed partial class ModernStudyNestForm : Form
     /// Builds a screen inside a NEW, hidden panel, then shows it in one go and throws the old one away.
     /// The user never sees a half-built screen, so there is nothing to flash or jump.
     /// </summary>
+    // True while the user drags the window edge (see the constructor). SwapBody uses it so it never
+    // switches composited painting off in the middle of a resize.
+    private bool isResizing;
+
     private void SwapBody(Action build)
     {
-        // Leaving the current screen: keep the page's formatting, then forget the old editor.
-        SyncEditorMarks();
-        pageEditor = null;
-        editorPage = null;
+        // FLICKER FIX (screen switches): paint off-screen for this one switch, then switch back.
+        // 1. Composited painting makes Windows draw the new screen into a hidden image and show it in one go.
+        // 2. Freeze stops the workspace from painting half-built steps while we swap the panels.
+        // Composited is switched off again once the app is idle (after the new screen has painted),
+        // so the blinking text cursor does not make the whole window repaint while typing.
+        NativeUi.SetComposited(this, true);
+        NativeUi.Freeze(workspace);
+        try
+        {
+            // Leaving the current screen: keep the page's formatting, then forget the old editor.
+            SyncEditorMarks();
+            pageEditor = null;
+            editorPage = null;
 
-        var old = body;
-        var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
-        fresh.Resize += (_, _) => layoutBody?.Invoke();
-        body = fresh;
-        layoutBody = null;
-        workspace.Controls.Add(fresh);
+            var old = body;
+            var fresh = new Panel { BackColor = Color.White, Visible = false, Bounds = old.Bounds };
+            fresh.Resize += (_, _) => layoutBody?.Invoke();
+            body = fresh;
+            layoutBody = null;
+            workspace.Controls.Add(fresh);
 
-        build(); // fills "fresh" while it is still invisible
+            build(); // fills "fresh" while it is still invisible
 
-        fresh.BringToFront();
-        fresh.Visible = true;
-        if (toast.Visible) toast.BringToFront();
-        workspace.Controls.Remove(old);
-        if (IsHandleCreated) BeginInvoke(new Action(old.Dispose));
-        else old.Dispose();
+            fresh.BringToFront();
+            fresh.Visible = true;
+            if (toast.Visible) toast.BringToFront();
+            workspace.Controls.Remove(old);
+            if (IsHandleCreated) BeginInvoke(new Action(old.Dispose));
+            else old.Dispose();
+        }
+        finally
+        {
+            NativeUi.Thaw(workspace); // allow painting again: the new screen is painted once, off-screen
+            Application.Idle += EndSwitchPainting;
+        }
+    }
+
+    /// <summary>
+    /// Runs once, when the app is idle after a screen switch (all painting is done by then).
+    /// Turns composited painting off again, unless the user is resizing the window right now.
+    /// </summary>
+    private void EndSwitchPainting(object? sender, EventArgs e)
+    {
+        Application.Idle -= EndSwitchPainting;
+        if (!isResizing) NativeUi.SetComposited(this, false, repaint: false);
     }
 
     /// <summary>

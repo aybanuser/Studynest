@@ -31,9 +31,12 @@ internal sealed class DrawingOverlay : Control
         if (StrokeStyles.Count > Strokes.Count)
             StrokeStyles.RemoveRange(Strokes.Count, StrokeStyles.Count - Strokes.Count);
 
+        // BLACK BOARD FIX: no OptimizedDoubleBuffer here. This overlay is see-through: Windows paints the
+        // page underneath first (WS_EX_TRANSPARENT, below), then we draw only the strokes on top.
+        // A double buffer starts out black and we never paint a background into it, so the whole
+        // drawing area showed up black instead of showing the white page underneath.
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
-                 ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
-                 ControlStyles.SupportsTransparentBackColor, true);
+                 ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
         SetStyle(ControlStyles.Selectable, false);
         BackColor = Color.Transparent;
         Cursor = Cursors.Cross;
@@ -108,7 +111,7 @@ internal sealed class DrawingOverlay : Control
         if (Strokes.Count == 0) return;
         Strokes.RemoveAt(Strokes.Count - 1);
         if (StrokeStyles.Count > Strokes.Count) StrokeStyles.RemoveAt(StrokeStyles.Count - 1);
-        Invalidate();
+        RepaintWithPage();
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -117,7 +120,7 @@ internal sealed class DrawingOverlay : Control
         if (Strokes.Count == 0) return;
         Strokes.Clear();
         StrokeStyles.Clear();
-        Invalidate();
+        RepaintWithPage();
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
@@ -132,8 +135,19 @@ internal sealed class DrawingOverlay : Control
             changed = true;
         }
 
-        if (changed) Invalidate();
+        if (changed) RepaintWithPage();
         return changed;
+    }
+
+    /// <summary>
+    /// Repaints this area together with the page underneath. Needed whenever a stroke is REMOVED
+    /// (undo, clear, eraser): the overlay paints no background, so without repainting the page first,
+    /// the removed stroke would still be visible. Adding a stroke only needs Invalidate().
+    /// </summary>
+    private void RepaintWithPage()
+    {
+        if (Parent is null) Invalidate();
+        else Parent.Invalidate(Bounds, invalidateChildren: true);
     }
 
     private static bool IsNearStroke(IReadOnlyList<Point> stroke, Point point)

@@ -43,12 +43,15 @@ internal static class NativeUi
     /// left on all the time, every blink of the text cursor made Windows repaint the whole window,
     /// which made text flicker.
     /// </summary>
-    public static void SetComposited(Control control, bool on)
+    /// <param name="repaint">
+    /// Repaint the window after switching off. Not needed after a screen switch, which has just painted.
+    /// </param>
+    public static void SetComposited(Control control, bool on, bool repaint = true)
     {
         if (!control.IsHandleCreated) return;
         var style = GetWindowLong(control.Handle, GWL_EXSTYLE);
         style = on ? style | WS_EX_COMPOSITED : style & ~WS_EX_COMPOSITED;
         SetWindowLong(control.Handle, GWL_EXSTYLE, style);
-        if (!on) control.Invalidate(true); // one clean repaint after resizing ends
+        if (!on && repaint) control.Invalidate(true); // one clean repaint after resizing ends
     }
 }
