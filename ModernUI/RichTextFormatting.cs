@@ -64,20 +64,24 @@ internal static class RichTextFormatting
     public static List<Mark> ReadMarks(RichTextBox box)
     {
         var marks = new List<Mark>();
-        var length = box.TextLength;
-        if (length == 0 || !box.IsHandleCreated) return marks;
+        if (box.TextLength == 0 || !box.IsHandleCreated) return marks;
 
-        // Remember what the user sees (selection + scroll position) and freeze drawing,
-        // so all the selecting below is invisible. Everything is put back at the end.
-        var selectionStart = box.SelectionStart;
-        var selectionLength = box.SelectionLength;
-        var scroll = GetScrollPosition(box);
+        // FLICKER FIX: we used to do all the selecting below inside the editor the user is looking at,
+        // then repaint the whole editor. Auto-save runs this 1.5 seconds after every pause in typing,
+        // so the page text blinked again and again. Now we copy the page into an invisible RichTextBox
+        // and read the formatting from the copy. The real editor is never touched, so nothing repaints,
+        // and the user's cursor, selection and scroll position stay exactly where they were.
+        using var copy = new RichTextBox();
+        _ = copy.Handle;    // creates the hidden editor window so Windows can answer formatting questions
+        copy.Rtf = box.Rtf; // Rtf = the text WITH its formatting (bold, highlight, ...)
+        var length = copy.TextLength;
+        if (length == 0) return marks;
+
         IsReading = true;
-        NativeUi.Freeze(box);
         try
         {
             var runs = new List<(int Start, int End, CHARFORMAT2 Format)>();
-            CollectRuns(box, 0, length, runs);
+            CollectRuns(copy, 0, length, runs);
 
             // Turn the runs into one Mark per continuous stretch of each style.
             foreach (var type in Enum.GetValues<MarkType>())
@@ -94,11 +98,7 @@ internal static class RichTextFormatting
         }
         finally
         {
-            // "finally" runs even if something above fails, so the editor never stays frozen.
-            IsReading = false; // before the Select below, so the toolbar buttons update for the restored selection
-            box.Select(selectionStart, selectionLength);
-            SetScrollPosition(box, scroll);
-            NativeUi.Thaw(box);
+            IsReading = false; // "finally" runs even if something above fails
         }
         return marks;
     }

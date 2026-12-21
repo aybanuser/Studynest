@@ -96,6 +96,10 @@ internal sealed partial class ModernStudyNestForm : Form
         DoubleBuffered = true;
         KeyPreview = true; // lets the form see Ctrl+S before any control does
         KeyDown += StudyNestForm_KeyDown;
+        // FLICKER FIX: paint off-screen only while the user drags the window edge (smooth resizing),
+        // and normally otherwise (so the blinking text cursor doesn't repaint the whole window).
+        ResizeBegin += (_, _) => NativeUi.SetComposited(this, true);
+        ResizeEnd += (_, _) => NativeUi.SetComposited(this, false);
         lockUi = new ModernLockUi(locks, this); // must be created before BuildShell/ShowPage use it
         service.Changed += MarkChanged; // new page, trash, restore, new notebook
         locks.Changed += MarkChanged;   // password set or removed
@@ -107,23 +111,8 @@ internal sealed partial class ModernStudyNestForm : Form
 
     // ---------------------------------------------------------------- anti-flicker
 
-    /// <summary>
-    /// FLICKER FIX. Normally Windows paints the window one control at a time: first the purple shell,
-    /// then the white workspace, then every card, button and text box on top. For a split second you
-    /// can see the half-painted steps, which looks like the whole window flickering.
-    /// WS_EX_COMPOSITED tells Windows to paint EVERYTHING into a hidden image first and then show the
-    /// finished image in one go (double-buffering for the whole window, not just one control).
-    /// </summary>
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            const int WS_EX_COMPOSITED = 0x02000000;
-            var cp = base.CreateParams;
-            cp.ExStyle |= WS_EX_COMPOSITED;
-            return cp;
-        }
-    }
+    // FLICKER FIX: composited painting (see NativeUi.SetComposited) is switched on only while the
+    // window is being resized, in the constructor: ResizeBegin turns it on, ResizeEnd turns it off.
 
     // ---------------------------------------------------------------- window background
 
@@ -981,6 +970,9 @@ internal sealed partial class ModernStudyNestForm : Form
         {
             var w = body.ClientSize.Width;
             heading.Location = new Point(2, 8);
+            // RESPONSIVE: the three buttons must fit between the "Pages" label and the right edge.
+            // If the window is too narrow, "Move notebook to Trash" (then "Notebook lock") shows only its icon.
+            FitButtonRow(w - heading.Right - 16, 10, [moveNotebook, notebookLock, addPage], [moveNotebook, notebookLock]);
             addPage.Location = new Point(w - addPage.Width, 0);
             notebookLock.Location = new Point(addPage.Left - 10 - notebookLock.Width, 0);
             moveNotebook.Location = new Point(notebookLock.Left - 10 - moveNotebook.Width, 0);
@@ -1102,6 +1094,10 @@ internal sealed partial class ModernStudyNestForm : Form
             var h = body.ClientSize.Height;
             title.SetBounds(0, 196, w, 58);
             tools.SetBounds(0, 258, w, 42);
+            // RESPONSIVE: if the toolbar is wider than the page, show only the icons of
+            // Page lock, then Move to trash, then Draw, so no button is cut off at the right edge.
+            var toolButtons = tools.Controls.OfType<PillButton>().ToArray();
+            FitButtonRow(w, 8, toolButtons, toolButtons.Where(b => b.IconText.Length > 0).Reverse().ToArray());
             const int editorTop = 312;
 
             var tipTop = h - 22;
@@ -1171,6 +1167,38 @@ internal sealed partial class ModernStudyNestForm : Form
         }
         MarkChanged(); // the page's drawings changed, so save
         ShowPage(); // rebuild so the previews below the notepad are up to date
+    }
+
+    /// <summary>
+    /// RESPONSIVE BUTTON ROWS. When the window is narrow, a row of pill buttons can be wider than its space,
+    /// so buttons overlap other things or get cut off. This first gives every button its full label.
+    /// If the row is still too wide, it turns buttons into icon-only buttons, in the order given,
+    /// until the row fits. The full label moves into a tooltip, so hovering still says what the button does.
+    /// </summary>
+    /// <param name="availableWidth">How many pixels the row may use.</param>
+    /// <param name="gap">The space between two buttons.</param>
+    /// <param name="all">Every button in the row.</param>
+    /// <param name="shrinkOrder">The buttons that may become icon-only, most expendable first.</param>
+    private void FitButtonRow(int availableWidth, int gap, PillButton[] all, PillButton[] shrinkOrder)
+    {
+        // 1. Start from the full labels. AccessibleName keeps each button's full label
+        //    (screen readers use it too, so an icon-only button still has a name).
+        foreach (var button in all)
+        {
+            button.AccessibleName ??= button.Text;
+            button.Text = button.AccessibleName ?? "";
+        }
+
+        int RowWidth() => all.Sum(b => b.Width) + gap * (all.Length - 1);
+
+        // 2. Still too wide? Hide labels one button at a time until the row fits.
+        foreach (var button in shrinkOrder)
+        {
+            if (RowWidth() <= availableWidth) return;
+            if (button.IconText.Length == 0) continue; // a button without an icon would be blank, so skip it
+            trashToolTip.SetToolTip(button, button.AccessibleName);
+            button.Text = ""; // PillButton resizes itself to a round icon button
+        }
     }
 
     private static PillButton AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
