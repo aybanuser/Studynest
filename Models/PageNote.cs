@@ -6,7 +6,7 @@ public sealed class PageNote(string title, string content) : ILockable
     /// <summary>The most drawings one page can hold.</summary>
     public const int MaxDrawings = 3;
 
-    public string Title { get; } = title;
+    public string Title { get; internal set; } = title;
 
     /// <summary>The page text, as PLAIN text. Bold, italic, underline and highlights are stored in Marks.</summary>
     public string Content { get; set; } = content;

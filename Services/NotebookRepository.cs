@@ -12,10 +12,10 @@ namespace StudyNest.Services;
 /// </summary>
 public sealed class NotebookRepository
 {
-    // Strokes don't have their own color or thickness yet (that comes with the Stroke class).
-    // Until then every line is saved with the app's pen color and width.
     private static readonly int DefaultStrokeColor = Color.FromArgb(75, 92, 207).ToArgb();
     private const double DefaultStrokeThickness = 3;
+
+    private sealed record StoredStroke(List<Point> Points, DrawingStrokeStyle Style);
 
     // =====================================================================
     //  LOADING
@@ -39,33 +39,38 @@ public sealed class NotebookRepository
     }
 
     /// <summary>Every pen line, grouped by the drawing it belongs to.</summary>
-    private static Dictionary<long, List<List<Point>>> LoadStrokes(SqliteConnection connection)
+    private static Dictionary<long, List<StoredStroke>> LoadStrokes(SqliteConnection connection)
     {
-        var result = new Dictionary<long, List<List<Point>>>();
-        using var reader = Query(connection, "SELECT DrawingId, Points FROM Strokes ORDER BY Id;");
+        var result = new Dictionary<long, List<StoredStroke>>();
+        using var reader = Query(connection, "SELECT DrawingId, Color, Thickness, ToolType, Points FROM Strokes ORDER BY Id;");
         while (reader.Read())
         {
             var drawingId = reader.GetInt64(0);
-            var points = ParsePoints(reader.GetString(1));
-            GetOrAddList(result, drawingId).Add(points);
+            var type = Enum.TryParse<DrawingToolType>(reader.GetString(3), true, out var savedType)
+                && savedType != DrawingToolType.Eraser
+                    ? savedType
+                    : DrawingToolType.Pen;
+            var style = new DrawingStrokeStyle(reader.GetInt32(1), reader.GetDouble(2), type);
+            GetOrAddList(result, drawingId).Add(new StoredStroke(ParsePoints(reader.GetString(4)), style));
         }
         return result;
     }
 
     /// <summary>Every drawing, grouped by the page it belongs to.</summary>
-    private static Dictionary<long, List<DrawingBlock>> LoadDrawings(SqliteConnection connection, Dictionary<long, List<List<Point>>> strokesByDrawing)
+    private static Dictionary<long, List<DrawingBlock>> LoadDrawings(SqliteConnection connection, Dictionary<long, List<StoredStroke>> strokesByDrawing)
     {
         var result = new Dictionary<long, List<DrawingBlock>>();
         using var reader = Query(connection, "SELECT Id, PageId, X, Y, Width, Height FROM Drawings ORDER BY Id;");
         while (reader.Read())
         {
+            var savedStrokes = strokesByDrawing.GetValueOrDefault(reader.GetInt64(0)) ?? [];
             var drawing = new DrawingBlock
             {
                 Id = reader.GetInt64(0),
                 Location = new Point(reader.GetInt32(2), reader.GetInt32(3)),
                 Size = new Size(reader.GetInt32(4), reader.GetInt32(5)),
-                // A drawing with no saved lines gets an empty list.
-                Strokes = strokesByDrawing.GetValueOrDefault(reader.GetInt64(0)) ?? [],
+                Strokes = savedStrokes.Select(stroke => stroke.Points).ToList(),
+                StrokeStyles = savedStrokes.Select(stroke => stroke.Style).ToList(),
             };
             GetOrAddList(result, reader.GetInt64(1)).Add(drawing);
         }
@@ -76,13 +81,14 @@ public sealed class NotebookRepository
     private static Dictionary<long, List<Mark>> LoadMarks(SqliteConnection connection)
     {
         var result = new Dictionary<long, List<Mark>>();
-        using var reader = Query(connection, "SELECT PageId, MarkType, Start, Length FROM Marks ORDER BY Id;");
+        using var reader = Query(connection, "SELECT PageId, MarkType, Start, Length, Color FROM Marks ORDER BY Id;");
         while (reader.Read())
         {
             // MarkType is saved as text ("bold", "highlight", ...). Skip anything we don't recognise
             // instead of crashing (e.g. a type added by a newer version of the app).
             if (!Enum.TryParse<MarkType>(reader.GetString(1), ignoreCase: true, out var type)) continue;
-            GetOrAddList(result, reader.GetInt64(0)).Add(new Mark(type, reader.GetInt32(2), reader.GetInt32(3)));
+            int? colorArgb = reader.IsDBNull(4) ? null : reader.GetInt32(4);
+            GetOrAddList(result, reader.GetInt64(0)).Add(new Mark(type, reader.GetInt32(2), reader.GetInt32(3), colorArgb));
         }
         return result;
     }
@@ -195,9 +201,9 @@ public sealed class NotebookRepository
         {
             if (mark.Length <= 0) continue; // nothing to save
             Insert(connection, transaction,
-                "INSERT INTO Marks (PageId, MarkType, Start, Length) VALUES ($pageId, $type, $start, $length) RETURNING Id;",
+                "INSERT INTO Marks (PageId, MarkType, Start, Length, Color) VALUES ($pageId, $type, $start, $length, $color) RETURNING Id;",
                 ("$pageId", page.Id), ("$type", mark.Type.ToString().ToLowerInvariant()),
-                ("$start", mark.Start), ("$length", mark.Length));
+                ("$start", mark.Start), ("$length", mark.Length), ("$color", mark.ColorArgb));
         }
 
         foreach (var drawing in page.Drawings)
@@ -208,12 +214,16 @@ public sealed class NotebookRepository
                 ("$x", drawing.Location.X), ("$y", drawing.Location.Y),
                 ("$w", drawing.Size.Width), ("$h", drawing.Size.Height));
 
-            foreach (var stroke in drawing.Strokes)
+            for (var index = 0; index < drawing.Strokes.Count; index++)
             {
+                var style = index < drawing.StrokeStyles.Count
+                    ? drawing.StrokeStyles[index]
+                    : new DrawingStrokeStyle(DefaultStrokeColor, DefaultStrokeThickness);
                 Insert(connection, transaction,
-                    "INSERT INTO Strokes (DrawingId, Color, Thickness, Points) VALUES ($drawingId, $color, $thickness, $points) RETURNING Id;",
-                    ("$drawingId", drawing.Id), ("$color", DefaultStrokeColor),
-                    ("$thickness", DefaultStrokeThickness), ("$points", FormatPoints(stroke)));
+                    "INSERT INTO Strokes (DrawingId, Color, Thickness, ToolType, Points) VALUES ($drawingId, $color, $thickness, $toolType, $points) RETURNING Id;",
+                    ("$drawingId", drawing.Id), ("$color", style.ColorArgb),
+                    ("$thickness", style.Thickness), ("$toolType", style.Type.ToString()),
+                    ("$points", FormatPoints(drawing.Strokes[index])));
             }
         }
     }

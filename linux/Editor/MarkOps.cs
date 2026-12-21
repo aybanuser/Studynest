@@ -24,7 +24,7 @@ internal static class MarkOps
     }
 
     /// <summary>Switches the style ON or OFF for the range, splitting and merging marks as needed.</summary>
-    public static void SetRange(List<Mark> marks, MarkType type, int start, int length, bool on)
+    public static void SetRange(List<Mark> marks, MarkType type, int start, int length, bool on, int? colorArgb = null)
     {
         if (length <= 0) return;
         var end = start + length;
@@ -39,10 +39,10 @@ internal static class MarkOps
             }
             // Keep the parts of the mark that stick out on the left and on the right of the range.
             if (mark.Start < start) result.Add(mark with { Length = start - mark.Start });
-            if (mark.End > end) result.Add(new Mark(type, end, mark.End - end));
+            if (mark.End > end) result.Add(mark with { Start = end, Length = mark.End - end });
         }
 
-        if (on) result.Add(new Mark(type, start, length));
+        if (on) result.Add(new Mark(type, start, length, colorArgb));
         Replace(marks, Normalize(result));
     }
 
@@ -75,7 +75,7 @@ internal static class MarkOps
             else if (stop == end && start <= offset) newEnd = stop - removed + inserted; // the whole deleted text was styled: keep the new text styled
             else newEnd = offset;                                                   // ends inside the deleted text
 
-            if (newEnd > newStart) result.Add(new Mark(mark.Type, newStart, newEnd - newStart));
+            if (newEnd > newStart) result.Add(mark with { Start = newStart, Length = newEnd - newStart });
         }
 
         Replace(marks, Normalize(result));
@@ -85,7 +85,7 @@ internal static class MarkOps
     public static List<Mark> Normalize(IEnumerable<Mark> marks)
     {
         var result = new List<Mark>();
-        foreach (var group in marks.Where(m => m.Length > 0 && m.Start >= 0).GroupBy(m => m.Type))
+        foreach (var group in marks.Where(m => m.Length > 0 && m.Start >= 0).GroupBy(m => (m.Type, m.ColorArgb)))
         {
             Mark? current = null;
             foreach (var mark in group.OrderBy(m => m.Start))

@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
@@ -35,12 +36,13 @@ internal sealed partial class MainWindow : Window
     private readonly NotebookService service = new();
     private readonly LockService locks = new();
     private readonly LockUi lockUi;
+    private WindowState windowStateBeforeFocusMode;
+    private bool focusMode;
 
     // AUTO-SAVE: after a change we wait 1.5 seconds, then save once.
     // If the user keeps typing, the wait restarts, so we save once after they pause.
     private readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(1500) };
     private readonly DispatcherTimer toastTimer = new();
-    private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(280) };
     private bool hasUnsavedChanges;
 
     private Notebook selectedNotebook;
@@ -49,9 +51,15 @@ internal sealed partial class MainWindow : Window
     private Action? pendingUndo; // what clicking "Undo" (or Ctrl+Z) does; null when there is nothing to undo
 
      private Border bodyHost = null!;      // the screen in the middle; replaced when you switch screens
+     private Border shellContainer = null!;
+     private Border shellFrame = null!;
+     private Grid workspaceHeader = null!;
+     private Grid leftWorkspace = null!;
 
     private TextBlock titleLabel = null!;
     private TextBox searchBox = null!;
+    private Popup searchPopup = null!;
+    private StackPanel searchSuggestions = null!;
     private Border toast = null!;
     private TextBlock toastLabel = null!;
     private TextBlock toastUndo = null!;
@@ -75,11 +83,6 @@ internal sealed partial class MainWindow : Window
 
         saveTimer.Tick += (_, _) => SaveNow();
         toastTimer.Tick += (_, _) => HideToast();
-        searchTimer.Tick += (_, _) =>
-        {
-            searchTimer.Stop();
-            Search(searchBox.Text ?? "");
-        };
         slideTimer.Tick += (_, _) => SlideStep();
 
         // Tunnel = this window sees the key BEFORE the editor (like KeyPreview in Windows Forms).
@@ -100,11 +103,50 @@ internal sealed partial class MainWindow : Window
 
     private void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
+        if (e.Key == Key.F11 && e.KeyModifiers == KeyModifiers.None)
+        {
+            if (currentView == ViewKind.Notes && !selectedNotebook.Deleted &&
+                !locks.IsLocked(selectedNotebook) && !locks.IsLocked(selectedPage))
+            {
+                ToggleFocusMode();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.Escape && focusMode)
+        {
+            ToggleFocusMode();
+            e.Handled = true;
+            return;
+        }
+
         // Ctrl+S: save right away instead of waiting for auto-save.
         if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.S)
         {
             SaveNow();
             ShowToast("Saved");
+            e.Handled = true;
+            return;
+        }
+
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.N &&
+            currentView == ViewKind.Notes && !selectedNotebook.Deleted && !locks.IsLocked(selectedNotebook))
+        {
+            selectedPage = service.AddPage(selectedNotebook);
+            ShowPage();
+            e.Handled = true;
+            return;
+        }
+
+        if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.F)
+        {
+            if (focusMode) ToggleFocusMode();
+            Dispatcher.UIThread.Post(() =>
+            {
+                searchBox.Focus();
+                searchBox.SelectAll();
+            }, DispatcherPriority.Loaded);
             e.Handled = true;
             return;
         }
@@ -157,7 +199,7 @@ internal sealed partial class MainWindow : Window
     private Control BuildShell()
     {
         // Purple rounded frame with a soft shadow. Margin leaves room for the shadow.
-        var shell = new Border
+        shellFrame = new Border
         {
             Background = Palette.Shell,
             CornerRadius = new CornerRadius(32),
@@ -174,9 +216,10 @@ internal sealed partial class MainWindow : Window
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*") };
         grid.Children.Add(sidebarHost);
         grid.Children.Add(workspace);
-        shell.Child = grid;
+        shellFrame.Child = grid;
 
-        return new Border { Background = Palette.WindowBackground(), Child = shell };
+        shellContainer = new Border { Background = Palette.WindowBackground(), Child = shellFrame };
+        return shellContainer;
     }
 
     /// <summary>The white rounded area: header (menu button, title, search), the screen, the right panel and the toast.</summary>
@@ -207,40 +250,71 @@ internal sealed partial class MainWindow : Window
                 Child = Icons.Create(Icons.Search, 16, Palette.Muted)
             }
         };
-        // Wait 280 ms after the last key before searching, so typing stays smooth.
         searchBox.PropertyChanged += (_, e) =>
         {
             if (e.Property != TextBox.TextProperty) return;
-            searchTimer.Stop();
-            searchTimer.Start();
+            UpdateSearchSuggestions();
+        };
+        searchBox.GotFocus += (_, _) => UpdateSearchSuggestions();
+        searchBox.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            Search(searchBox.Text ?? "");
+            searchPopup.IsOpen = false;
+            e.Handled = true;
         };
         Grid.SetColumn(searchBox, 2);
 
-        var header = new Grid
+        searchSuggestions = new StackPanel();
+        searchPopup = new Popup
+        {
+            PlacementTarget = searchBox,
+            Placement = PlacementMode.Bottom,
+            VerticalOffset = 6,
+            IsLightDismissEnabled = true,
+            Child = new Border
+            {
+                Background = Palette.White,
+                BorderBrush = Palette.Line,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(14),
+                BoxShadow = Palette.ShellShadow,
+                MaxHeight = 340,
+                Width = 380,
+                Child = new ScrollViewer
+                {
+                    MaxHeight = 340,
+                    Content = searchSuggestions
+                }
+            }
+        };
+
+        workspaceHeader = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
             Margin = new Thickness(0, 22, 0, 22)
         };
-        header.Children.Add(toggle);
-        header.Children.Add(titleLabel);
-        header.Children.Add(searchBox);
+        workspaceHeader.Children.Add(toggle);
+        workspaceHeader.Children.Add(titleLabel);
+        workspaceHeader.Children.Add(searchBox);
+        workspaceHeader.Children.Add(searchPopup);
 
         bodyHost = new Border { Background = Palette.White };
         Grid.SetRow(bodyHost, 1);
 
-        var left = new Grid
+        leftWorkspace = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,*"),
             Margin = new Thickness(32, 0, 32, 18)
         };
-        left.Children.Add(header);
-        left.Children.Add(bodyHost);
+        leftWorkspace.Children.Add(workspaceHeader);
+        leftWorkspace.Children.Add(bodyHost);
 
         sidePanel = BuildSide();
         Grid.SetColumn(sidePanel, 1);
 
         var main = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        main.Children.Add(left);
+        main.Children.Add(leftWorkspace);
         main.Children.Add(sidePanel);
 
         // The toast floats over the bottom of the workspace.
@@ -299,12 +373,45 @@ internal sealed partial class MainWindow : Window
 
     private void SetTitle(string text) => titleLabel.Text = text;
 
+    private void ToggleFocusMode()
+    {
+        focusMode = !focusMode;
+        if (focusMode)
+        {
+            windowStateBeforeFocusMode = WindowState;
+            shellContainer.Margin = new Thickness(0);
+            shellFrame.Margin = new Thickness(0);
+            shellFrame.Padding = new Thickness(0);
+            shellFrame.CornerRadius = new CornerRadius(0);
+            sidebarHost.IsVisible = false;
+            workspaceHeader.IsVisible = false;
+            sidePanel.IsVisible = false;
+            leftWorkspace.Margin = new Thickness(0);
+            WindowState = WindowState.FullScreen;
+        }
+        else
+        {
+            shellContainer.ClearValue(MarginProperty);
+            shellFrame.Margin = new Thickness(24);
+            shellFrame.Padding = new Thickness(14);
+            shellFrame.CornerRadius = new CornerRadius(32);
+            sidebarHost.IsVisible = true;
+            workspaceHeader.IsVisible = true;
+            leftWorkspace.Margin = new Thickness(32, 0, 32, 18);
+            WindowState = windowStateBeforeFocusMode;
+            UpdateSideVisibility();
+        }
+
+        searchPopup.IsOpen = false;
+        ShowPage();
+    }
+
     /// <summary>The right panel hides itself when the window gets too narrow.</summary>
     private void UpdateSideVisibility()
     {
         const double shellSpace = 76; // window margin + shell padding on both sides
         var workspaceWidth = Bounds.Width - shellSpace - sidebarHost.Width;
-        sidePanel.IsVisible = workspaceWidth >= 880;
+        sidePanel.IsVisible = !focusMode && workspaceWidth >= 880;
     }
 
     // ---------------------------------------------------------------- toast
@@ -338,15 +445,146 @@ internal sealed partial class MainWindow : Window
     {
         if (string.IsNullOrWhiteSpace(query)) return;
 
+        try
+        {
+            SearchHistoryStore.Add(query);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ShowToast("Couldn't save search history: " + ex.Message);
+        }
+
         // LOCK: locks.IsHidden makes search skip locked pages, so their text can't be found.
         var result = service.FindFirstMatch(query, locks.IsHidden);
-        if (result is null) return;
+        if (result is null)
+        {
+            ShowToast("No matching pages");
+            return;
+        }
         if (result.Notebook == selectedNotebook && result.Page == selectedPage && currentView == ViewKind.Notes) return;
 
+        OpenSearchResult(result);
+    }
+
+    private void OpenSearchResult(SearchResult result)
+    {
         selectedNotebook = result.Notebook;
         selectedPage = result.Page;
         RefreshNotebooks(); // keeps the sidebar highlight in sync with the match
         ShowPage();
+    }
+
+    private void UpdateSearchSuggestions()
+    {
+        searchSuggestions.Children.Clear();
+        var query = (searchBox.Text ?? "").Trim();
+        if (query.Length == 0)
+        {
+            AddSuggestionHeading("Recent searches");
+            IReadOnlyList<string> history;
+            try
+            {
+                history = SearchHistoryStore.GetRecent();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AddSuggestionHeading("Search history unavailable");
+                ShowToast(ex.Message);
+                searchPopup.IsOpen = true;
+                return;
+            }
+
+            foreach (var item in history)
+            {
+                var captured = item;
+                AddSuggestion(captured, "Search again", () =>
+                {
+                    searchBox.Text = captured;
+                    searchPopup.IsOpen = false;
+                    Search(captured);
+                });
+            }
+        }
+        else
+        {
+            AddSuggestionHeading("Suggested pages");
+            var matches = service.GetActiveNotebooks()
+                .SelectMany(notebook => notebook.Pages
+                    .Where(page => !page.Deleted &&
+                        !locks.IsHidden(notebook, page) &&
+                        (page.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                         page.Content.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    .Select(page => new SearchResult(notebook, page)))
+                .OrderByDescending(result => result.Page.Title.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(result => result.Page.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+                .Take(8)
+                .ToList();
+
+            foreach (var result in matches)
+            {
+                var captured = result;
+                var detail = $"{result.Notebook.Name}  ·  {Snippet(result.Page.Preview)}";
+                AddSuggestion(result.Page.Title, detail, () =>
+                {
+                    try
+                    {
+                        SearchHistoryStore.Add(query);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        ShowToast("Couldn't save search history: " + ex.Message);
+                    }
+                    searchPopup.IsOpen = false;
+                    OpenSearchResult(captured);
+                });
+            }
+
+            if (matches.Count == 0) AddSuggestionHeading("No matching pages");
+        }
+
+        searchPopup.IsOpen = true;
+    }
+
+    private void AddSuggestionHeading(string text)
+    {
+        searchSuggestions.Children.Add(new TextBlock
+        {
+            Text = text,
+            FontSize = 12,
+            FontWeight = FontWeight.Bold,
+            Foreground = Palette.Muted,
+            Margin = new Thickness(14, 12, 14, 6)
+        });
+    }
+
+    private void AddSuggestion(string title, string detail, Action select)
+    {
+        var content = new StackPanel { Spacing = 3 };
+        content.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = Palette.Ink,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        content.Children.Add(new TextBlock
+        {
+            Text = detail,
+            FontSize = 12,
+            Foreground = Palette.Muted,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        var button = new Button
+        {
+            Content = content,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(14, 8),
+            Cursor = new Cursor(StandardCursorType.Hand)
+        };
+        button.Click += (_, _) => select();
+        searchSuggestions.Children.Add(button);
     }
 
     /// <summary>Shows a new screen in the middle of the window (the old one is thrown away).</summary>

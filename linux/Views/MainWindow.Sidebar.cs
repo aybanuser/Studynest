@@ -138,6 +138,10 @@ internal sealed partial class MainWindow
             open.Click += (_, _) => OpenNotebook(captured);
             contextMenu.Items.Add(open);
             contextMenu.Items.Add(new Separator());
+            var rename = new MenuItem { Header = "Rename notebook..." };
+            rename.Click += async (_, _) => await RenameNotebookAsync(captured);
+            contextMenu.Items.Add(rename);
+            contextMenu.Items.Add(new Separator());
             lockUi.AddMenuItems(contextMenu, "this notebook", captured, RefreshCurrentView);
             contextMenu.Items.Add(new Separator());
             var moveToTrash = new MenuItem { Header = "Move to Trash" };
@@ -155,6 +159,17 @@ internal sealed partial class MainWindow
         selectedPage = service.GetFirstActivePage(notebook);
         RefreshNotebooks();
         ShowPage();
+    }
+
+    private async Task RenameNotebookAsync(Notebook notebook)
+    {
+        var name = await AppDialogs.PromptAsync(this, "Rename notebook", "Enter a new notebook name:",
+            notebook.Name, "Save");
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        service.RenameNotebook(notebook, name);
+        RefreshNotebooks();
+        if (notebook == selectedNotebook) RefreshCurrentView();
     }
 
     // LOCK: redraw the sidebar (lock icons) AND the page. Used after any lock change or unlock.

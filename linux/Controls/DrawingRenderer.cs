@@ -1,27 +1,45 @@
 using Avalonia.Media;
-using StudyNest.Linux.Theme;
+using StudyNest.Models;
 
 namespace StudyNest.Linux.Controls;
 
 /// <summary>
-/// Draws pen strokes. Strokes are stored as System.Drawing points (that is what the shared Models and the
-/// database use), so a "map" function converts each stored point to an on-screen Avalonia point.
+/// Draws styled strokes stored as System.Drawing points, mapping them to Avalonia screen coordinates.
 /// </summary>
 internal static class DrawingRenderer
 {
-    private const double Thickness = 3;
+    private static readonly DrawingStrokeStyle DefaultStyle =
+        new(System.Drawing.Color.FromArgb(75, 92, 207).ToArgb(), 3);
 
     public static void Draw(DrawingContext context, IEnumerable<List<System.Drawing.Point>> strokes,
-        Func<System.Drawing.Point, Avalonia.Point> map)
-    {
-        var pen = new Pen(Palette.Primary, Thickness, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
+        Func<System.Drawing.Point, Avalonia.Point> map) =>
+        Draw(context, strokes.ToList(), [], map);
 
-        foreach (var stroke in strokes)
+    public static void Draw(DrawingContext context, IReadOnlyList<List<System.Drawing.Point>> strokes,
+        IReadOnlyList<DrawingStrokeStyle> styles, Func<System.Drawing.Point, Avalonia.Point> map)
+    {
+        for (var index = 0; index < strokes.Count; index++)
         {
+            var stroke = strokes[index];
+            var style = index < styles.Count ? styles[index] : DefaultStyle;
+            var color = Avalonia.Media.Color.FromUInt32(unchecked((uint)style.ColorArgb));
+            var width = Math.Max(1, style.Thickness);
+            switch (style.Type)
+            {
+                case DrawingToolType.Marker:
+                    width = Math.Max(width, 6);
+                    color = Avalonia.Media.Color.FromArgb((byte)(color.A * 0.72), color.R, color.G, color.B);
+                    break;
+                case DrawingToolType.Highlighter:
+                    color = Avalonia.Media.Color.FromArgb((byte)(color.A * 0.28), color.R, color.G, color.B);
+                    break;
+            }
+
+            var brush = new SolidColorBrush(color);
+            var pen = new Pen(brush, width, lineCap: PenLineCap.Round, lineJoin: PenLineJoin.Round);
             if (stroke.Count == 1)
             {
-                // A single click makes a dot.
-                context.DrawEllipse(Palette.Primary, null, map(stroke[0]), Thickness / 2, Thickness / 2);
+                context.DrawEllipse(brush, null, map(stroke[0]), width / 2, width / 2);
             }
             else if (stroke.Count > 1)
             {

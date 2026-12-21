@@ -37,7 +37,11 @@ internal static class RichTextFormatting
     /// The B / I / U / Highlight buttons: turns the style ON for the selection, or OFF if the whole
     /// selection already has it (same as Word). With no selection, it applies to the next typed text.
     /// </summary>
-    public static void Toggle(RichTextBox box, MarkType type) => SetStyle(box, type, !IsOn(box, type));
+    public static void Toggle(RichTextBox box, MarkType type, int? highlightColorArgb = null) =>
+        SetStyle(box, type, !IsOn(box, type), highlightColorArgb);
+
+    public static void SetHighlightColor(RichTextBox box, int colorArgb) =>
+        SetStyle(box, MarkType.Highlight, true, colorArgb);
 
     /// <summary>Shows a page's saved Marks in the editor. Call right after putting the page text in.</summary>
     public static void ApplyMarks(RichTextBox box, IEnumerable<Mark> marks)
@@ -49,7 +53,7 @@ internal static class RichTextFormatting
             // Skip marks that don't fit the text (should not happen, but never crash over formatting).
             if (mark.Start < 0 || mark.Length <= 0 || mark.Start >= length) continue;
             box.Select(mark.Start, Math.Min(mark.Length, length - mark.Start));
-            SetStyle(box, mark.Type, true);
+            SetStyle(box, mark.Type, true, mark.ColorArgb);
         }
         box.Select(0, 0); // put the cursor at the start, nothing selected
     }
@@ -83,13 +87,32 @@ internal static class RichTextFormatting
             foreach (var type in Enum.GetValues<MarkType>())
             {
                 var start = -1;
+                int? colorArgb = null;
                 foreach (var run in runs)
                 {
                     var on = HasStyle(run.Format, type);
-                    if (on && start < 0) start = run.Start;                    // a stretch begins
-                    if (!on && start >= 0) { marks.Add(new Mark(type, start, run.Start - start)); start = -1; } // it ends
+                    int? runColor = type == MarkType.Highlight && on
+                        ? ColorTranslator.FromWin32(run.Format.crBackColor).ToArgb()
+                        : null;
+                    if (on && start < 0)
+                    {
+                        start = run.Start;
+                        colorArgb = runColor;
+                    }
+                    else if (on && type == MarkType.Highlight && colorArgb != runColor)
+                    {
+                        marks.Add(new Mark(type, start, run.Start - start, colorArgb));
+                        start = run.Start;
+                        colorArgb = runColor;
+                    }
+                    if (!on && start >= 0)
+                    {
+                        marks.Add(new Mark(type, start, run.Start - start, colorArgb));
+                        start = -1;
+                        colorArgb = null;
+                    }
                 }
-                if (start >= 0) marks.Add(new Mark(type, start, length - start)); // runs to the end of the text
+                if (start >= 0) marks.Add(new Mark(type, start, length - start, colorArgb)); // runs to the end of the text
             }
         }
         finally
@@ -122,7 +145,7 @@ internal static class RichTextFormatting
     }
 
     /// <summary>Turns one style on or off for the current selection, without touching the other styles.</summary>
-    private static void SetStyle(RichTextBox box, MarkType type, bool on)
+    private static void SetStyle(RichTextBox box, MarkType type, bool on, int? highlightColorArgb = null)
     {
         var format = NewFormat();
         switch (type)
@@ -141,7 +164,10 @@ internal static class RichTextFormatting
                 break;
             case MarkType.Highlight:
                 format.dwMask = CFM_BACKCOLOR;
-                format.crBackColor = ColorTranslator.ToWin32(HighlightColor);
+                var highlightColor = highlightColorArgb is { } argb
+                    ? Color.FromArgb(argb)
+                    : HighlightColor;
+                format.crBackColor = ColorTranslator.ToWin32(highlightColor);
                 format.dwEffects = on ? 0 : CFE_AUTOBACKCOLOR; // "auto" background = no highlight
                 break;
         }

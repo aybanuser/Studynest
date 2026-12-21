@@ -77,6 +77,28 @@ public sealed class NotebookService
         return page;
     }
 
+    public void RenameNotebook(Notebook notebook, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        var newName = name.Trim();
+        if (notebook.Name == newName) return;
+
+        notebook.Name = newName;
+        notebook.Initials = MakeInitials(newName);
+        Changed?.Invoke();
+    }
+
+    public void RenamePage(PageNote page, string title)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(title);
+        var newTitle = title.Trim();
+        if (page.Title == newTitle) return;
+
+        page.Title = newTitle;
+        page.UpdatedAt = DateTime.Now;
+        Changed?.Invoke();
+    }
+
     /// <summary>First page that is not in Trash. Creates a new page if there is none.</summary>
     public PageNote GetFirstActivePage(Notebook notebook)
     {

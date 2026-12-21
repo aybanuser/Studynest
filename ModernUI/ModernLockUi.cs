@@ -26,6 +26,7 @@ internal sealed class ModernLockUi(LockService locks, Form owner)
         // That is fine because every action calls refresh(), which rebuilds the screen.
         var menu = new ContextMenuStrip { Font = ModernTheme.Ui(10), ShowImageMargin = false };
         AddMenuItems(menu, itemName, item, refresh);
+        ModernTheme.StyleContextMenu(menu);
 
         button.Click += (_, _) => menu.Show(button, new Point(0, button.Height + 4)); // open just below the button
         button.Disposed += (_, _) => menu.Dispose(); // free the menu with the button

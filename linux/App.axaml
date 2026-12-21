@@ -6,5 +6,23 @@
     <FluentTheme />
     <!-- Styles for the page editor (AvaloniaEdit). Without this line the editor draws nothing. -->
     <StyleInclude Source="avares://AvaloniaEdit/Themes/Fluent/AvaloniaEdit.xaml" />
+    <Style Selector="ContextMenu">
+      <Setter Property="Background" Value="#FFFFFF" />
+      <Setter Property="BorderBrush" Value="#E8E3F6" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="12" />
+      <Setter Property="Padding" Value="5" />
+    </Style>
+    <Style Selector="MenuItem">
+      <Setter Property="Foreground" Value="#2E2A52" />
+    </Style>
+    <Style Selector="MenuItem:pointerover">
+      <Setter Property="Background" Value="#EEE9FF" />
+      <Setter Property="Foreground" Value="#5E51B7" />
+    </Style>
+    <Style Selector="MenuItem:pressed">
+      <Setter Property="Background" Value="#5E51B7" />
+      <Setter Property="Foreground" Value="#FFFFFF" />
+    </Style>
   </Application.Styles>
 </Application>

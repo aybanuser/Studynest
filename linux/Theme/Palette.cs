@@ -19,6 +19,7 @@ internal static class Palette
     public static readonly Avalonia.Media.Color InkColor = Rgb(46, 42, 82);
     public static readonly Avalonia.Media.Color PrimaryColor = Rgb(94, 81, 183);
     public static readonly Avalonia.Media.Color LavenderColor = Rgb(245, 242, 255);
+    public static readonly Avalonia.Media.Color HighlightColor = Rgb(255, 236, 153);
 
     public static readonly Avalonia.Media.Color[] CardTopColors =
         [Rgb(241, 238, 255), Rgb(247, 236, 255), Rgb(255, 239, 244)];
@@ -50,7 +51,7 @@ internal static class Palette
     public static readonly IBrush ToastLink = Solid(Rgb(196, 181, 253));
 
     /// <summary>The yellow marker color behind highlighted text.</summary>
-    public static readonly IBrush Highlight = Solid(Rgb(255, 236, 153));
+    public static readonly IBrush Highlight = Solid(HighlightColor);
 
     public static readonly IBrush[] CardAccents = CardAccentColors.Select(c => (IBrush)Solid(c)).ToArray();
     public static readonly IBrush[] CardSoft = CardBottomColors.Select(c => (IBrush)Solid(c)).ToArray();

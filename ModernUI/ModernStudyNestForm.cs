@@ -3,7 +3,7 @@ using System.Drawing.Imaging;
 using System.Globalization;
 using StudyNest.Models;
 using StudyNest.Services;
-using StudyNest.Views; // DrawingDialog, DrawingRenderer, CanvasPanel (reused as they are)
+using StudyNest.Views;
 
 namespace StudyNest.ModernUI;
 
@@ -24,6 +24,12 @@ internal sealed partial class ModernStudyNestForm : Form
     private readonly NotebookService service = new();
     private readonly LockService locks = new();
     private readonly ModernLockUi lockUi;
+    private bool focusMode;
+    private FormWindowState windowStateBeforeFocusMode;
+    private FormBorderStyle borderStyleBeforeFocusMode;
+    private int highlightColorArgb = Color.FromArgb(255, 236, 153).ToArgb();
+    private DrawingOverlay? drawingOverlay;
+    private List<DrawingBlock> originalDrawings = [];
 
     // AUTO-SAVE: after a change we wait 1.5 seconds, then save once.
     // If the user keeps typing, the wait restarts, so we save once after they pause
@@ -71,6 +77,7 @@ internal sealed partial class ModernStudyNestForm : Form
     private Action? pendingUndo;       // what clicking "Undo" (or Ctrl+Z) does; null when there is nothing to undo
     private const int UndoSeconds = 8; // how long Undo stays available after moving something to Trash
     private RoundedInput search = null!;
+    private ContextMenuStrip? searchSuggestions;
     private MiniCalendar calendar = null!;
     private RoundedPanel reminderHost = null!;
     private Label reminderDateLabel = null!;
@@ -164,6 +171,7 @@ internal sealed partial class ModernStudyNestForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        CloseSearchSuggestions();
         saveTimer.Dispose();
         sidebarTimer.Dispose();
         toastTimer.Dispose();
@@ -176,6 +184,40 @@ internal sealed partial class ModernStudyNestForm : Form
 
     private void StudyNestForm_KeyDown(object? sender, KeyEventArgs e)
     {
+        if (e.KeyCode == Keys.F11 && !e.Control && !e.Alt && !e.Shift &&
+            currentView == ViewKind.Notes && !selectedNotebook.Deleted &&
+            !locks.IsLocked(selectedNotebook) && !locks.IsLocked(selectedPage))
+        {
+            ToggleFocusMode();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+
+        if (e.KeyCode == Keys.Escape && focusMode)
+        {
+            ToggleFocusMode();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+
+        if (e.Control && e.KeyCode == Keys.N && currentView == ViewKind.Notes &&
+            !selectedNotebook.Deleted && !locks.IsLocked(selectedNotebook))
+        {
+            selectedPage = service.AddPage(selectedNotebook);
+            ShowPage();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+
+        if (e.Control && e.KeyCode == Keys.F)
+        {
+            if (focusMode) ToggleFocusMode();
+            search.Box.Focus();
+            search.Box.SelectAll();
+            e.Handled = e.SuppressKeyPress = true;
+            return;
+        }
+
         if (e.Control && e.KeyCode == Keys.S)
         {
             SaveCurrentPage();
@@ -279,6 +321,15 @@ internal sealed partial class ModernStudyNestForm : Form
     private void LayoutShell()
     {
         shell.SetBounds(0, 0, ClientSize.Width, ClientSize.Height);
+        if (focusMode)
+        {
+            sidebarHost.Visible = false;
+            side.Visible = false;
+            workspace.SetBounds(0, 0, ClientSize.Width, ClientSize.Height);
+            LayoutWorkspace();
+            return;
+        }
+
         var inner = InnerBounds();
         PlaceSidebar(inner);
         PlaceSide(inner);      // before the workspace: the workspace needs to know whether the right panel is shown
@@ -288,6 +339,11 @@ internal sealed partial class ModernStudyNestForm : Form
     /// <summary>The workspace's left edge follows the sidebar's right edge, so it is pushed along while the sidebar slides.</summary>
     private void PlaceWorkspace(Rectangle inner)
     {
+        if (focusMode)
+        {
+            workspace.SetBounds(0, 0, ClientSize.Width, ClientSize.Height);
+            return;
+        }
         var left = inner.X + Math.Max(12, sidebarShown);
         workspace.SetBounds(left, inner.Y + 12, Math.Max(0, inner.Right - 12 - left), Math.Max(0, inner.Height - 24));
     }
@@ -582,9 +638,12 @@ internal sealed partial class ModernStudyNestForm : Form
             };
             contextMenu.Items.Add("Open notebook", null, (_, _) => OpenNotebook(captured));
             contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add("Rename notebook...", null, (_, _) => RenameNotebook(captured));
+            contextMenu.Items.Add(new ToolStripSeparator());
             lockUi.AddMenuItems(contextMenu, "this notebook", captured, RefreshCurrentView);
             contextMenu.Items.Add(new ToolStripSeparator());
             contextMenu.Items.Add("Move to Trash", null, (_, _) => MoveNotebookToTrash(captured));
+            ModernTheme.StyleContextMenu(contextMenu);
             item.ContextMenuStrip = contextMenu;
             item.Disposed += (_, _) => contextMenu.Dispose();
 
@@ -600,6 +659,27 @@ internal sealed partial class ModernStudyNestForm : Form
         selectedPage = service.GetFirstActivePage(notebook);
         RefreshNotebooks();
         ShowPage();
+    }
+
+    private void RenameNotebook(Notebook notebook)
+    {
+        var name = ModernDialogs.Prompt(this, "Rename notebook", "Enter a new notebook name:",
+            notebook.Name, "Save");
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        service.RenameNotebook(notebook, name);
+        RefreshNotebooks();
+        if (notebook == selectedNotebook) RefreshCurrentView();
+    }
+
+    private void RenamePage(PageNote page)
+    {
+        var title = ModernDialogs.Prompt(this, "Rename page", "Enter a new page name:",
+            page.Title, "Save");
+        if (string.IsNullOrWhiteSpace(title)) return;
+
+        service.RenamePage(page, title);
+        RefreshCurrentView();
     }
 
     private void MoveNotebookToTrash(Notebook notebook)
@@ -670,8 +750,24 @@ internal sealed partial class ModernStudyNestForm : Form
 
         search = new RoundedInput(Glyph.Search) { PlaceholderText = "Search notebooks and pages..." };
         searchTimer = new System.Windows.Forms.Timer { Interval = 280 };
-        searchTimer.Tick += (_, _) => { searchTimer.Stop(); Search(search.Value); };
+        searchTimer.Tick += (_, _) => { searchTimer.Stop(); UpdateSearchSuggestions(); };
         search.ValueChanged += (_, _) => { searchTimer.Stop(); searchTimer.Start(); };
+        search.Box.Enter += (_, _) => UpdateSearchSuggestions();
+        search.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                searchTimer.Stop();
+                CloseSearchSuggestions();
+                Search(search.Value);
+                e.Handled = e.SuppressKeyPress = true;
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                CloseSearchSuggestions();
+                e.Handled = e.SuppressKeyPress = true;
+            }
+        };
 
         body = new Panel { BackColor = Color.White };
 
@@ -706,6 +802,20 @@ internal sealed partial class ModernStudyNestForm : Form
     {
         var w = workspace.Width;
         var h = workspace.Height;
+        if (focusMode)
+        {
+            toggle.Visible = false;
+            titleLabel.Visible = false;
+            search.Visible = false;
+            body.SetBounds(0, 0, w, h);
+            toast.Location = new Point((w - toast.Width) / 2, Math.Max(0, h - 76));
+            layoutBody?.Invoke();
+            return;
+        }
+
+        toggle.Visible = true;
+        titleLabel.Visible = true;
+        search.Visible = true;
         var mainWidth = sideShown ? w - SidePanelWidth - 12 : w;
 
         const int pad = BodyPad;
@@ -719,6 +829,39 @@ internal sealed partial class ModernStudyNestForm : Form
     }
 
     private void SetTitle(string text) => titleLabel.Text = text;
+
+    private void ToggleFocusMode()
+    {
+        if (!focusMode)
+        {
+            windowStateBeforeFocusMode = WindowState;
+            borderStyleBeforeFocusMode = FormBorderStyle;
+            focusMode = true;
+            FormBorderStyle = FormBorderStyle.None;
+            WindowState = FormWindowState.Maximized;
+            shell.Fill = Color.White;
+            shell.Radius = 0;
+            shell.ShadowSize = 0;
+            workspace.Radius = 0;
+        }
+        else
+        {
+            focusMode = false;
+            FormBorderStyle = borderStyleBeforeFocusMode;
+            WindowState = windowStateBeforeFocusMode;
+            shell.Fill = ModernTheme.ShellPurple;
+            shell.Radius = 32;
+            shell.ShadowSize = ShellInset;
+            workspace.Radius = 26;
+            toggle.Visible = true;
+            titleLabel.Visible = true;
+            search.Visible = true;
+        }
+
+        LayoutShell();
+        ShowPage();
+        if (focusMode) pageEditor?.Focus();
+    }
 
     /// <summary>
     /// Shows a short message at the bottom of the workspace.
@@ -970,12 +1113,65 @@ internal sealed partial class ModernStudyNestForm : Form
             };
             if (card.Selected) selectedCard = card;
             card.Click += (_, _) => { if (captured == selectedPage) return; selectedPage = captured; ShowPage(); };
+            var contextMenu = new ContextMenuStrip { ShowImageMargin = false };
+            contextMenu.Items.Add("Open page", null, (_, _) =>
+            {
+                selectedPage = captured;
+                ShowPage();
+            });
+            contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add("Rename page...", null, (_, _) => RenamePage(captured));
+            contextMenu.Items.Add(new ToolStripSeparator());
+            lockUi.AddMenuItems(contextMenu, "this page", captured, RefreshAll);
+            contextMenu.Items.Add(new ToolStripSeparator());
+            contextMenu.Items.Add("Move to Trash", null, (_, _) =>
+            {
+                var owner = selectedNotebook;
+                service.MoveToTrash(captured);
+                if (captured == selectedPage) selectedPage = service.GetFirstActivePage(owner);
+                RefreshCurrentView();
+                ShowToast("Page moved to Trash", () =>
+                {
+                    service.Restore(captured);
+                    if (owner.Deleted) { ShowToast("Page restored (its notebook is in Trash)"); return; }
+                    selectedNotebook = owner;
+                    selectedPage = captured;
+                    RefreshNotebooks();
+                    ShowPage();
+                });
+            });
+            ModernTheme.StyleContextMenu(contextMenu);
+            card.ContextMenuStrip = contextMenu;
+            card.Disposed += (_, _) => contextMenu.Dispose();
             tabs.Controls.Add(card);
         }
         var addTab = new PageCard { AddMode = true, Size = new Size(96, 118), Margin = new Padding(0) };
         addTab.Click += (_, _) => { selectedPage = service.AddPage(selectedNotebook); ShowPage(); };
         tabs.Controls.Add(addTab);
         body.Controls.AddRange([heading, addPage, notebookLock, moveNotebook, tabs]);
+
+        Label? focusTitle = null;
+        PillButton? exitFocus = null;
+        if (focusMode)
+        {
+            heading.Visible = false;
+            addPage.Visible = false;
+            notebookLock.Visible = false;
+            moveNotebook.Visible = false;
+            tabs.Visible = false;
+            focusTitle = new Label
+            {
+                Text = $"{selectedNotebook.Name}  \u00B7  {selectedPage.Title}",
+                Font = ModernTheme.Ui(12, FontStyle.Bold),
+                ForeColor = ModernTheme.Muted,
+                BackColor = Color.Transparent,
+                AutoEllipsis = true
+            };
+            exitFocus = new PillButton("Exit focus mode (Esc)", Glyph.View, PillStyle.Soft);
+            exitFocus.Click += (_, _) => ToggleFocusMode();
+            body.Controls.Add(focusTitle);
+            body.Controls.Add(exitFocus);
+        }
 
         int LayoutTop()
         {
@@ -1000,8 +1196,9 @@ internal sealed partial class ModernStudyNestForm : Form
         }
 
         // ---- title + formatting toolbar
-        var title = new Label { Text = selectedPage.Title, Font = ModernTheme.Ui(26, FontStyle.Bold), ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
-        var tools = new FlowLayoutPanel { WrapContents = false, BackColor = Color.White };
+        var page0 = selectedPage;
+        var title = new Label { Text = page0.Title, Font = ModernTheme.Ui(26, FontStyle.Bold), ForeColor = ModernTheme.Ink, BackColor = Color.Transparent, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+        var tools = new FlowLayoutPanel { WrapContents = true, BackColor = Color.White };
         // FORMATTING: each button switches its style on/off for the selected text (real formatting, no symbols).
         var formatButtons = new Dictionary<MarkType, PillButton>
         {
@@ -1010,12 +1207,104 @@ internal sealed partial class ModernStudyNestForm : Form
             [MarkType.Highlight] = AddTool(tools, "Highlight", FontStyle.Regular, () => ApplyFormat(MarkType.Highlight)),
             [MarkType.Underline] = AddTool(tools, "U", FontStyle.Underline, () => ApplyFormat(MarkType.Underline)),
         };
+        var highlightColorButton = AddTool(tools, "Highlight color", FontStyle.Regular, () => { });
+        highlightColorButton.Visible = false;
+        var highlightColorMenu = CreateColorMenu(
+        [
+            ("Yellow", Color.FromArgb(255, 236, 153).ToArgb()),
+            ("Green", Color.FromArgb(183, 228, 199).ToArgb()),
+            ("Blue", Color.FromArgb(189, 224, 254).ToArgb()),
+            ("Pink", Color.FromArgb(255, 200, 221).ToArgb()),
+            ("Purple", Color.FromArgb(220, 198, 242).ToArgb()),
+            ("Orange", Color.FromArgb(255, 214, 165).ToArgb())
+        ], SetHighlightColor);
+        highlightColorButton.Click += (_, _) => highlightColorMenu.Show(highlightColorButton, new Point(0, highlightColorButton.Height + 4));
+        highlightColorButton.Disposed += (_, _) => highlightColorMenu.Dispose();
         trashToolTip.SetToolTip(formatButtons[MarkType.Bold], "Bold (Ctrl+B)");
         trashToolTip.SetToolTip(formatButtons[MarkType.Italic], "Italic (Ctrl+I)");
         trashToolTip.SetToolTip(formatButtons[MarkType.Highlight], "Highlight (Ctrl+H)");
         trashToolTip.SetToolTip(formatButtons[MarkType.Underline], "Underline (Ctrl+U)");
-        AddTool(tools, "Draw", FontStyle.Regular, AddDrawing, Glyph.Edit);
-        AddTool(tools, "Move to trash", FontStyle.Regular, () =>
+
+        var drawButton = AddTool(tools, "Draw", FontStyle.Regular, () => { }, Glyph.Edit);
+        var drawingOptions = new List<Control>();
+        void AddDrawingOption(Control control)
+        {
+            control.Visible = false;
+            control.Margin = new Padding(0, 0, 8, 4);
+            tools.Controls.Add(control);
+            drawingOptions.Add(control);
+        }
+
+        PillButton DrawingAction(string text, Action action, PillStyle style = PillStyle.Soft)
+        {
+            var button = new PillButton(text, "", style)
+            {
+                Font = ModernTheme.Ui(9),
+                Margin = new Padding(0, 0, 8, 4)
+            };
+            button.Click += (_, _) => action();
+            return button;
+        }
+
+        var saveDrawingButton = DrawingAction("Save", () => { }, PillStyle.Filled);
+        AddDrawingOption(saveDrawingButton);
+        AddDrawingOption(DrawingAction("Undo line", () => drawingOverlay?.UndoLine()));
+        AddDrawingOption(DrawingAction("Clear drawing", () => drawingOverlay?.Clear()));
+        AddDrawingOption(DrawingAction("Save as PNG", ExportDrawingOverlay));
+        var cancelDrawingButton = DrawingAction("Cancel", () => { }, PillStyle.Outline);
+        AddDrawingOption(cancelDrawingButton);
+
+        var drawingTool = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Font = ModernTheme.Ui(9),
+            Width = 120,
+            Height = 34,
+            BackColor = Color.White,
+            ForeColor = ModernTheme.Ink
+        };
+        drawingTool.Items.AddRange(Enum.GetValues<DrawingToolType>().Cast<object>().ToArray());
+        drawingTool.SelectedItem = DrawingToolType.Pen;
+        drawingTool.SelectedIndexChanged += (_, _) =>
+        {
+            if (drawingOverlay is not null && drawingTool.SelectedItem is DrawingToolType type)
+                drawingOverlay.ActiveTool = type;
+        };
+        AddDrawingOption(drawingTool);
+
+        var drawingSize = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Font = ModernTheme.Ui(9),
+            Width = 72,
+            Height = 34,
+            BackColor = Color.White,
+            ForeColor = ModernTheme.Ink
+        };
+        drawingSize.Items.AddRange([1, 2, 3, 5, 8, 12, 16, 24]);
+        drawingSize.SelectedItem = 3;
+        drawingSize.SelectedIndexChanged += (_, _) =>
+        {
+            if (drawingOverlay is not null && drawingSize.SelectedItem is int size)
+                drawingOverlay.PenThickness = size;
+        };
+        AddDrawingOption(drawingSize);
+
+        var penColorButton = DrawingAction("Pen color", () => { });
+        var penColorMenu = CreateColorMenu(
+        [
+            ("Black", Color.FromArgb(36, 36, 36).ToArgb()),
+            ("Red", Color.FromArgb(229, 57, 53).ToArgb()),
+            ("Blue", Color.FromArgb(25, 118, 210).ToArgb()),
+            ("Green", Color.FromArgb(46, 125, 50).ToArgb()),
+            ("Purple", ModernTheme.Primary.ToArgb()),
+            ("Orange", Color.FromArgb(239, 108, 0).ToArgb())
+        ], color => { if (drawingOverlay is not null) drawingOverlay.PenColorArgb = color; });
+        penColorButton.Click += (_, _) => penColorMenu.Show(penColorButton, new Point(0, penColorButton.Height + 4));
+        penColorButton.Disposed += (_, _) => penColorMenu.Dispose();
+        AddDrawingOption(penColorButton);
+
+        var movePageToTrash = AddTool(tools, "Move to trash", FontStyle.Regular, () =>
         {
             // No "Are you sure?" box: the page only goes to Trash, and the toast offers Undo.
             var trashedPage = selectedPage;
@@ -1033,11 +1322,13 @@ internal sealed partial class ModernStudyNestForm : Form
                 ShowPage();
             });
         }, Glyph.Trash);
+        var focusModeButton = AddTool(tools, "Focus mode", FontStyle.Regular, ToggleFocusMode, Glyph.View);
+        trashToolTip.SetToolTip(focusModeButton, "Focus mode (F11; Esc to exit)");
         // LOCK: menu button (Set password / Lock now / Remove lock) for this page, at the end of the toolbar.
-        tools.Controls.Add(lockUi.CreateMenuButton("Page lock", "this page", selectedPage, RefreshAll));
+        var pageLockButton = lockUi.CreateMenuButton("Page lock", "this page", selectedPage, RefreshAll);
+        tools.Controls.Add(pageLockButton);
 
         // ---- the editor, inside a rounded white card
-        var page0 = selectedPage;
         // A RichTextBox (not a TextBox) can show bold, italic, underline and highlight colors.
         var editor = new RichTextBox
         {
@@ -1065,64 +1356,185 @@ internal sealed partial class ModernStudyNestForm : Form
             if (RichTextFormatting.IsReading) return; // ReadMarks is just scanning, not the user
             foreach (var (type, button) in formatButtons)
                 button.Style = RichTextFormatting.IsOn(editor, type) ? PillStyle.Filled : PillStyle.Soft;
+            highlightColorButton.Visible = RichTextFormatting.IsOn(editor, MarkType.Highlight);
         };
         editor.KeyDown += EditorKeyDown;
         pageEditor = editor;
         editorPage = page0;
         var editorCard = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 22, Padding = new Padding(24, 20, 20, 16) };
         editorCard.Controls.Add(editor);
+        var drawingData = GetDrawingData(page0.Drawings);
+        var overlay = new DrawingOverlay(drawingData.Strokes, drawingData.Styles) { Dock = DockStyle.Fill };
+        drawingOverlay = overlay;
+        overlay.Changed += (_, _) =>
+        {
+            SaveOverlayDrawings(page0, overlay);
+            page0.UpdatedAt = DateTime.Now;
+            MarkChanged();
+        };
+        editorCard.Controls.Add(overlay);
 
         var tip = new Label { Text = "Tip: select text, then press B, I, U or Highlight (Ctrl+B / I / U / H). Highlights appear in the Study List. Press Draw to sketch.", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9), AutoSize = true };
+        tip.Visible = !focusMode;
         body.Controls.AddRange([title, tools, editorCard, tip]);
 
-        // ---- saved drawings: small previews below the notepad. Click one to edit it.
-        var blocks = selectedPage.Drawings;
-        Label? drawLabel = null;
-        var previews = new List<RoundedPanel>();
-        if (blocks.Count > 0)
+        var optionControls = drawingOptions;
+        var highlightActive = RichTextFormatting.IsOn(editor, MarkType.Highlight);
+        highlightColorButton.Visible = highlightActive;
+        movePageToTrash.Visible = !focusMode;
+        focusModeButton.Visible = !focusMode;
+        pageLockButton.Visible = !focusMode;
+
+        void SetDrawingMode(bool active)
         {
-            drawLabel = new Label { Text = $"Saved drawings ({blocks.Count}/{PageNote.MaxDrawings})  \u00B7  click one to edit", ForeColor = ModernTheme.Muted, BackColor = Color.Transparent, Font = ModernTheme.Ui(9, FontStyle.Bold), AutoSize = true };
-            body.Controls.Add(drawLabel);
-            foreach (var block in blocks)
+            overlay.Visible = active;
+            drawButton.Style = active ? PillStyle.Filled : PillStyle.Soft;
+            foreach (var control in optionControls) control.Visible = active;
+            if (active)
             {
-                var captured = block;
-                var surface = new CanvasPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(252, 253, 255), Cursor = Cursors.Hand };
-                surface.Paint += (_, e) => DrawingRenderer.DrawStrokesFit(e.Graphics, captured.Strokes, surface.ClientSize);
-                surface.Click += (_, _) => EditDrawing(captured);
-                var card = new RoundedPanel { Fill = Color.White, BorderColor = ModernTheme.Line, Radius = 20, Padding = new Padding(10) };
-                card.Controls.Add(surface);
-                previews.Add(card);
-                body.Controls.Add(card);
+                overlay.Cursor = Cursors.Cross;
+                overlay.BringToFront();
             }
+            else
+            {
+                overlay.Cursor = Cursors.Default;
+                editor.Focus();
+            }
+            layoutBody?.Invoke();
+        }
+
+        void StartDrawingMode()
+        {
+            if (overlay.Visible) return;
+            originalDrawings = CloneDrawings(page0.Drawings);
+            SetDrawingMode(true);
+        }
+
+        void SaveDrawingMode()
+        {
+            SaveOverlayDrawings(page0, overlay);
+            page0.UpdatedAt = DateTime.Now;
+            SetDrawingMode(false);
+            MarkChanged();
+        }
+
+        void CancelDrawingMode()
+        {
+            page0.Drawings.Clear();
+            page0.Drawings.AddRange(CloneDrawings(originalDrawings));
+            LoadDrawingOverlay(overlay, originalDrawings);
+            page0.UpdatedAt = DateTime.Now;
+            SetDrawingMode(false);
+            MarkChanged();
+        }
+
+        drawButton.Click += (_, _) => StartDrawingMode();
+        saveDrawingButton.Click += (_, _) => SaveDrawingMode();
+        cancelDrawingButton.Click += (_, _) => CancelDrawingMode();
+
+        if (focusTitle is not null && exitFocus is not null)
+        {
+            title.Visible = false;
+            exitFocus.BringToFront();
         }
 
         layoutBody = () =>
         {
-            var w = LayoutTop();
+            var w = body.ClientSize.Width;
             var h = body.ClientSize.Height;
-            title.SetBounds(0, 196, w, 58);
-            tools.SetBounds(0, 258, w, 42);
-            const int editorTop = 312;
+            if (focusMode && focusTitle is not null && exitFocus is not null)
+            {
+                focusTitle.SetBounds(24, 14, Math.Max(0, w - 260), 34);
+                exitFocus.SetBounds(Math.Max(24, w - exitFocus.Width - 24), 10, exitFocus.Width, 40);
+                tools.SetBounds(24, 54, Math.Max(0, w - 48), 82);
+                editorCard.SetBounds(24, 142, Math.Max(0, w - 48), Math.Max(120, h - 162));
+                return;
+            }
 
+            LayoutTop();
+            title.SetBounds(0, 196, w, 58);
+            tools.SetBounds(0, 258, w, 80);
             var tipTop = h - 22;
             tip.Location = new Point(2, tipTop);
-            var editorBottom = tipTop - 8;
-            if (drawLabel is not null)
-            {
-                // Always 3 equal slots, filled from the left, so the previews keep the same size as you add more.
-                const int previewHeight = 120;
-                const int gap = 12;
-                var previewWidth = (w - gap * (PageNote.MaxDrawings - 1)) / PageNote.MaxDrawings;
-                var previewTop = tipTop - 8 - previewHeight;
-                for (var i = 0; i < previews.Count; i++)
-                    previews[i].SetBounds(i * (previewWidth + gap), previewTop, previewWidth, previewHeight);
-                drawLabel.Location = new Point(2, previewTop - 24);
-                editorBottom = previewTop - 30;
-            }
-            editorCard.SetBounds(0, editorTop, w, Math.Max(120, editorBottom - editorTop));
+            editorCard.SetBounds(0, 342, w, Math.Max(120, tipTop - 350));
         };
         layoutBody();
         ScrollCardIntoView(tabs, selectedCard);
+    }
+
+    private static (List<List<Point>> Strokes, List<DrawingStrokeStyle> Styles) GetDrawingData(
+        IEnumerable<DrawingBlock> drawings)
+    {
+        var strokes = new List<List<Point>>();
+        var styles = new List<DrawingStrokeStyle>();
+        var defaultStyle = new DrawingStrokeStyle(Color.FromArgb(75, 92, 207).ToArgb(), 3);
+        foreach (var drawing in drawings)
+        {
+            for (var index = 0; index < drawing.Strokes.Count; index++)
+            {
+                var stroke = drawing.Strokes[index];
+                if (stroke.Count == 0) continue;
+                strokes.Add(new List<Point>(stroke));
+                styles.Add(index < drawing.StrokeStyles.Count ? drawing.StrokeStyles[index] : defaultStyle);
+            }
+        }
+        return (strokes, styles);
+    }
+
+    private static List<DrawingBlock> CloneDrawings(IEnumerable<DrawingBlock> drawings) =>
+        drawings.Select(drawing => new DrawingBlock
+        {
+            Id = drawing.Id,
+            Location = drawing.Location,
+            Size = drawing.Size,
+            Strokes = drawing.Strokes.Select(stroke => new List<Point>(stroke)).ToList(),
+            StrokeStyles = drawing.StrokeStyles.ToList()
+        }).ToList();
+
+    private static void LoadDrawingOverlay(DrawingOverlay overlay, IEnumerable<DrawingBlock> drawings)
+    {
+        var data = GetDrawingData(drawings);
+        overlay.Strokes.Clear();
+        overlay.Strokes.AddRange(data.Strokes);
+        overlay.StrokeStyles.Clear();
+        overlay.StrokeStyles.AddRange(data.Styles);
+        overlay.Invalidate();
+    }
+
+    private static void SaveOverlayDrawings(PageNote page, DrawingOverlay overlay)
+    {
+        var pairs = overlay.Strokes
+            .Select((stroke, index) => (stroke, index))
+            .Where(pair => pair.stroke.Count > 0)
+            .ToList();
+        if (pairs.Count == 0)
+        {
+            page.Drawings.Clear();
+            return;
+        }
+
+        var drawing = page.Drawings.FirstOrDefault() ?? new DrawingBlock();
+        drawing.Strokes = pairs.Select(pair => new List<Point>(pair.stroke)).ToList();
+        drawing.StrokeStyles = pairs.Select(pair => overlay.StrokeStyles[pair.index]).ToList();
+        drawing.Location = Point.Empty;
+        drawing.Size = overlay.ClientSize;
+        page.Drawings.Clear();
+        page.Drawings.Add(drawing);
+    }
+
+    private void ExportDrawingOverlay()
+    {
+        if (drawingOverlay is null) return;
+        using var dialog = new SaveFileDialog { Filter = "PNG image|*.png", FileName = "drawing.png" };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        using var bitmap = new Bitmap(Math.Max(1, drawingOverlay.ClientSize.Width), Math.Max(1, drawingOverlay.ClientSize.Height));
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.White);
+            DrawingRenderer.DrawStrokes(graphics, drawingOverlay.Strokes, drawingOverlay.StrokeStyles);
+        }
+        bitmap.Save(dialog.FileName, ImageFormat.Png);
     }
 
     /// <summary>Scrolls the card row so the selected card is visible (after the screen has been laid out).</summary>
@@ -1133,44 +1545,6 @@ internal sealed partial class ModernStudyNestForm : Form
         {
             if (!tabs.IsDisposed && !card.IsDisposed) tabs.ScrollControlIntoView(card);
         }));
-    }
-
-    /// <summary>"Draw" button: opens the drawing window for a NEW drawing (at most PageNote.MaxDrawings per page).</summary>
-    private void AddDrawing()
-    {
-        if (selectedPage.Drawings.Count >= PageNote.MaxDrawings)
-        {
-            ShowToast($"Maximum of {PageNote.MaxDrawings} drawings per page");
-            return;
-        }
-        EditDrawing(null);
-    }
-
-    /// <summary>
-    /// Opens the drawing window. block = null makes a new drawing; otherwise that drawing is edited.
-    /// Save puts it below the notepad. Saving an empty drawing removes it.
-    /// </summary>
-    private void EditDrawing(DrawingBlock? block)
-    {
-        var blocks = selectedPage.Drawings;
-        using var dialog = new DrawingDialog(block?.Strokes ?? new List<List<Point>>());
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
-
-        if (block is null)
-        {
-            if (dialog.Strokes.Count == 0) return; // nothing drawn, nothing to add
-            blocks.Add(new DrawingBlock { Strokes = dialog.Strokes });
-        }
-        else if (dialog.Strokes.Count == 0)
-        {
-            blocks.Remove(block); // the user cleared it and saved
-        }
-        else
-        {
-            block.Strokes = dialog.Strokes;
-        }
-        MarkChanged(); // the page's drawings changed, so save
-        ShowPage(); // rebuild so the previews below the notepad are up to date
     }
 
     private static PillButton AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
@@ -1190,12 +1564,39 @@ internal sealed partial class ModernStudyNestForm : Form
     private void ApplyFormat(MarkType type)
     {
         if (pageEditor is null || pageEditor.IsDisposed || editorPage is null) return;
-        RichTextFormatting.Toggle(pageEditor, type);
+        RichTextFormatting.Toggle(pageEditor, type,
+            type == MarkType.Highlight ? highlightColorArgb : null);
         pageEditor.Focus(); // clicking the button took the focus away; give it back so typing continues
         editorPage.UpdatedAt = DateTime.Now;
         SyncEditorMarks();
         MarkChanged();      // formatting doesn't fire TextChanged, so ask for a save ourselves
         if (type == MarkType.Highlight) RefreshSide(); // the "Study highlights" panel shows highlights right away
+    }
+
+    private void SetHighlightColor(int colorArgb)
+    {
+        highlightColorArgb = colorArgb;
+        if (pageEditor is null || pageEditor.IsDisposed || editorPage is null) return;
+        RichTextFormatting.SetHighlightColor(pageEditor, colorArgb);
+        editorPage.UpdatedAt = DateTime.Now;
+        SyncEditorMarks();
+        MarkChanged();
+        RefreshSide();
+        pageEditor.Focus();
+    }
+
+    private static ContextMenuStrip CreateColorMenu(
+        (string Name, int Argb)[] options,
+        Action<int> select)
+    {
+        var menu = new ContextMenuStrip { ShowImageMargin = false };
+        foreach (var option in options)
+        {
+            var color = option.Argb;
+            menu.Items.Add(option.Name, null, (_, _) => select(color));
+        }
+        ModernTheme.StyleContextMenu(menu);
+        return menu;
     }
 
     /// <summary>Keyboard shortcuts inside the page editor.</summary>
@@ -1310,14 +1711,114 @@ internal sealed partial class ModernStudyNestForm : Form
     private void Search(string query)
     {
         if (string.IsNullOrWhiteSpace(query)) return;
-        // LOCK: locks.IsHidden makes search skip locked pages, so their text can't be found.
+        SaveSearchHistory(query);
         var result = service.FindFirstMatch(query, locks.IsHidden);
         if (result is null) return;
         if (result.Notebook == selectedNotebook && result.Page == selectedPage && currentView == ViewKind.Notes) return;
+        OpenSearchResult(result);
+    }
+
+    private void OpenSearchResult(SearchResult result)
+    {
         selectedNotebook = result.Notebook;
         selectedPage = result.Page;
         RefreshNotebooks(); // keeps the sidebar highlight in sync with the match
         ShowPage();
+    }
+
+    private void UpdateSearchSuggestions()
+    {
+        CloseSearchSuggestions();
+        var query = search.Value.Trim();
+        var menu = new ContextMenuStrip { ShowImageMargin = false };
+
+        if (query.Length == 0)
+        {
+            menu.Items.Add(new ToolStripMenuItem("Recent searches") { Enabled = false });
+            IReadOnlyList<string> history;
+            try
+            {
+                history = SearchHistoryStore.GetRecent();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                menu.Items.Add(new ToolStripMenuItem("Search history unavailable") { Enabled = false });
+                ShowToast(ex.Message);
+                history = [];
+            }
+
+            if (history.Count == 0)
+                menu.Items.Add(new ToolStripMenuItem("No recent searches") { Enabled = false });
+            foreach (var item in history)
+            {
+                var captured = item;
+                menu.Items.Add(captured, null, (_, _) =>
+                {
+                    searchTimer.Stop();
+                    search.Value = captured;
+                    CloseSearchSuggestions();
+                    Search(captured);
+                });
+            }
+        }
+        else
+        {
+            menu.Items.Add(new ToolStripMenuItem("Suggested pages") { Enabled = false });
+            var matches = service.GetActiveNotebooks()
+                .SelectMany(notebook => notebook.Pages
+                    .Where(page => !page.Deleted &&
+                        !locks.IsHidden(notebook, page) &&
+                        (page.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                         page.Content.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    .Select(page => new SearchResult(notebook, page)))
+                .OrderByDescending(result => result.Page.Title.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+                .ThenByDescending(result => result.Page.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+                .Take(8)
+                .ToList();
+
+            if (matches.Count == 0)
+                menu.Items.Add(new ToolStripMenuItem("No matching pages") { Enabled = false });
+            foreach (var result in matches)
+            {
+                var captured = result;
+                var label = $"{result.Page.Title}  \u00B7  {result.Notebook.Name}";
+                menu.Items.Add(label, null, (_, _) =>
+                {
+                    SaveSearchHistory(query);
+                    OpenSearchResult(captured);
+                });
+            }
+        }
+
+        ModernTheme.StyleContextMenu(menu);
+        searchSuggestions = menu;
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(searchSuggestions, menu)) searchSuggestions = null;
+            menu.Dispose();
+        };
+        menu.Show(search, new Point(0, search.Height + 4));
+    }
+
+    private void SaveSearchHistory(string query)
+    {
+        try
+        {
+            SearchHistoryStore.Add(query);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ShowToast("Couldn't save search history: " + ex.Message);
+        }
+    }
+
+    private void CloseSearchSuggestions()
+    {
+        var menu = searchSuggestions;
+        searchSuggestions = null;
+        if (menu is null) return;
+        menu.Close();
+        menu.Dispose();
     }
 
     private void AddNotebook()

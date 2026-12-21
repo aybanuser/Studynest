@@ -1,5 +1,6 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
+using System.Windows.Forms;
 
 namespace StudyNest.ModernUI;
 
@@ -26,6 +27,7 @@ internal static class ModernTheme
     public static readonly Color Line = Color.FromArgb(232, 227, 246);
     public static readonly Color SidebarText = Color.FromArgb(214, 210, 240);
     public static readonly Color Danger = Color.FromArgb(200, 70, 100);
+    public static readonly Color MenuHover = Color.FromArgb(236, 231, 252);
 
     // Pastel page cards cycle through lavender -> violet -> pink (like the reference).
     public static readonly Color[] CardTop = [Color.FromArgb(241, 238, 255), Color.FromArgb(247, 236, 255), Color.FromArgb(255, 239, 244)];
@@ -50,6 +52,49 @@ internal static class ModernTheme
     public static Font Icons(float size) => GetFont("Segoe MDL2 Assets", size, FontStyle.Regular);
 
     // ---- Drawing helpers ----
+
+    public static void StyleContextMenu(ContextMenuStrip menu)
+    {
+        menu.Font = Ui(10);
+        menu.BackColor = Color.White;
+        menu.ForeColor = Ink;
+        menu.Padding = new Padding(4);
+        menu.RenderMode = ToolStripRenderMode.Professional;
+        menu.Renderer = new AccentMenuRenderer();
+        foreach (ToolStripItem item in menu.Items)
+        {
+            item.BackColor = Color.White;
+            item.ForeColor = Ink;
+        }
+    }
+
+    private sealed class AccentMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public AccentMenuRenderer() : base(new AccentMenuColors()) { }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Selected ? Primary : Ink;
+            base.OnRenderItemText(e);
+        }
+    }
+
+    private sealed class AccentMenuColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => Color.White;
+        public override Color MenuItemSelected => MenuHover;
+        public override Color MenuItemSelectedGradientBegin => MenuHover;
+        public override Color MenuItemSelectedGradientEnd => MenuHover;
+        public override Color MenuItemBorder => Line;
+        public override Color MenuItemPressedGradientBegin => Primary;
+        public override Color MenuItemPressedGradientMiddle => Primary;
+        public override Color MenuItemPressedGradientEnd => PrimaryHover;
+        public override Color ImageMarginGradientBegin => Color.White;
+        public override Color ImageMarginGradientMiddle => Color.White;
+        public override Color ImageMarginGradientEnd => Color.White;
+        public override Color SeparatorDark => Line;
+        public override Color SeparatorLight => Color.White;
+    }
 
     /// <summary>A rectangle with round corners as a path you can fill or outline.</summary>
     public static GraphicsPath RoundedRect(RectangleF r, float radius)

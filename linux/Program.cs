@@ -13,3 +13,4 @@ internal static class Program
             .UsePlatformDetect()
             .LogToTrace();
 }
+    

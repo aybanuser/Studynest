@@ -10,8 +10,8 @@ public sealed class Notebook : ILockable
         Pages.Add(firstPage);
     }
 
-    public string Name { get; }
-    public string Initials { get; }
+    public string Name { get; internal set; }
+    public string Initials { get; internal set; }
 
      /// <summary>The notebook's row number in the database. 0 means "not saved yet".</summary>
     public long Id { get; set; }

@@ -104,6 +104,7 @@ public static class Database
                 Length   INTEGER NOT NULL
             );
             """);
+        AddColumnIfMissing(connection, "Marks", "Color", "INTEGER");
 
         // A drawing block placed on a page (where it sits and how big it is).
         Execute(connection, """
@@ -130,6 +131,7 @@ public static class Database
                 SortOrder INTEGER NOT NULL DEFAULT 0
             );
             """);
+        AddColumnIfMissing(connection, "Strokes", "ToolType", "TEXT NOT NULL DEFAULT 'Pen'");
 
         // Calendar reminders (this replaces reminders.json later).
         // Date is saved as text "yyyy-MM-dd" so it sorts correctly.

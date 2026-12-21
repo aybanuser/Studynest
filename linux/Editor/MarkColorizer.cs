@@ -8,7 +8,7 @@ namespace StudyNest.Linux.Editor;
 
 /// <summary>
 /// Tells the editor how to DRAW the page's marks: bold and italic change the font, underline adds a line,
-/// highlight paints a yellow background. The text itself stays plain; the marks only change how it looks.
+/// highlight paints its saved background color. The text stays plain; marks only change how it looks.
 /// </summary>
 internal sealed class MarkColorizer : DocumentColorizingTransformer
 {
@@ -32,11 +32,11 @@ internal sealed class MarkColorizer : DocumentColorizingTransformer
             if (end <= start) continue;
 
             var type = mark.Type;
-            ChangeLinePart(start, end, element => Apply(element, type));
+            ChangeLinePart(start, end, element => Apply(element, type, mark.ColorArgb));
         }
     }
 
-    private static void Apply(VisualLineElement element, MarkType type)
+    private static void Apply(VisualLineElement element, MarkType type, int? colorArgb)
     {
         var properties = element.TextRunProperties;
         switch (type)
@@ -58,7 +58,10 @@ internal sealed class MarkColorizer : DocumentColorizingTransformer
                 properties.SetTextDecorations(TextDecorations.Underline);
                 break;
             case MarkType.Highlight:
-                properties.SetBackgroundBrush(Palette.Highlight);
+                var color = colorArgb is { } argb
+                    ? Avalonia.Media.Color.FromUInt32(unchecked((uint)argb))
+                    : Palette.HighlightColor;
+                properties.SetBackgroundBrush(new SolidColorBrush(color));
                 break;
         }
     }
