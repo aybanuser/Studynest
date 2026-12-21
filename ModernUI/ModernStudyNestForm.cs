@@ -1539,6 +1539,38 @@ internal sealed partial class ModernStudyNestForm : Form
         }));
     }
 
+    /// <summary>
+    /// RESPONSIVE BUTTON ROWS. When the window is narrow, a row of pill buttons can be wider than its space,
+    /// so buttons overlap other things or get cut off. This first gives every button its full label.
+    /// If the row is still too wide, it turns buttons into icon-only buttons, in the order given,
+    /// until the row fits. The full label moves into a tooltip, so hovering still says what the button does.
+    /// </summary>
+    /// <param name="availableWidth">How many pixels the row may use.</param>
+    /// <param name="gap">The space between two buttons.</param>
+    /// <param name="all">Every button in the row.</param>
+    /// <param name="shrinkOrder">The buttons that may become icon-only, most expendable first.</param>
+    private void FitButtonRow(int availableWidth, int gap, PillButton[] all, PillButton[] shrinkOrder)
+    {
+        // 1. Start from the full labels. AccessibleName keeps each button's full label
+        //    (screen readers use it too, so an icon-only button still has a name).
+        foreach (var button in all)
+        {
+            button.AccessibleName ??= button.Text;
+            button.Text = button.AccessibleName ?? "";
+        }
+
+        int RowWidth() => all.Sum(b => b.Width) + gap * (all.Length - 1);
+
+        // 2. Still too wide? Hide labels one button at a time until the row fits.
+        foreach (var button in shrinkOrder)
+        {
+            if (RowWidth() <= availableWidth) return;
+            if (button.IconText.Length == 0) continue; // a button without an icon would be blank, so skip it
+            trashToolTip.SetToolTip(button, button.AccessibleName);
+            button.Text = ""; // PillButton resizes itself to a round icon button
+        }
+    }
+
     private static PillButton AddTool(Control panel, string text, FontStyle style, Action action, string icon = "")
     {
         var button = new PillButton(text, icon, PillStyle.Soft)
